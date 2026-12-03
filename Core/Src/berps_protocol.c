@@ -140,10 +140,29 @@ void berps_get_ip(uint8_t ip[4])
     ip[3] = (c != NULL) ? c->octet : 200u;   /* unmapped -> stands out */
 }
 
+/* Camera take of 12-01 15:40 (BERPS_SQUEEZE_CUT_CAM2 = 1, set for every image of
+   that run): the boards with table priority 1 and 2 swap, so the breathing
+   board is the second highest and the second camera the third. 0 = the table. */
+#ifndef BERPS_SQUEEZE_CUT_CAM2
+#define BERPS_SQUEEZE_CUT_CAM2 0
+#endif
 uint8_t berps_get_priority(void)
 {
     const berps_node_cfg_t *c = berps_find_cfg();
+#if BERPS_SQUEEZE_CUT_CAM2
+    uint8_t p = (c != NULL) ? c->priority : 255u;
+    if (p == 1u)
+    {
+        p = 2u;
+    }
+    else if (p == 2u)
+    {
+        p = 1u;
+    }
+    return p;
+#else
     return (c != NULL) ? c->priority : 255u;    /* unmapped -> lowest */
+#endif
 }
 
 /**

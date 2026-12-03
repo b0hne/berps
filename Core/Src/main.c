@@ -32,6 +32,11 @@
    subdir.mk files under Debug/, which CubeIDE owns and regenerates. */
 #include "berps_bench.c"
 #endif
+#if BERPS_CAMERA
+/* Camera build only; same reason as berps_bench.c: the generated subdir.mk
+   does not list berps_camera.c, so the camera image compiles it from here. */
+#include "berps_camera.c"
+#endif
 #include "udp_sync.h"          /* udp_sync_worker + the sender's sync getters */
 #include "berps_epoch_plane.h" /* berps_epoch_plane_task */
 #include "berps_membership.h"    /* rejection counters for the :9000 line */
@@ -742,6 +747,7 @@ static void berps_log(const char *s, int len)
 #define BERPS_LOAD_FIXED 2   /* uniform PCT% of fair share -> tag F90/F50 */
 #define BERPS_LOAD_GRADED 3  /* static per-priority counts -> tag G  */
 #define BERPS_LOAD_BREATHE 4 /* graded base + breathing cameras + greedy tail -> tag B */
+#define BERPS_LOAD_SQUEEZE 5 /* FIXED fair share; priority 2 breathes up to the rest of the cycle -> tag S */
 
 /* Multi-rate contracts. Off by default: with BERPS_MULTIRATE unset every node
    keeps period 1 and berps_schedule_is_due() returns true unconditionally,
@@ -844,6 +850,8 @@ _Static_assert(BERPS_TICK_CENTI_US > BERPS_FRAME_WIRE_CENTI_US,
 #define BERPS_PAYLOAD_TAG "F" BERPS_STR(BERPS_LOAD_PCT)
 #elif BERPS_LOAD_MODE == BERPS_LOAD_GRADED
 #define BERPS_PAYLOAD_TAG "G"
+#elif BERPS_LOAD_MODE == BERPS_LOAD_SQUEEZE
+#define BERPS_PAYLOAD_TAG "S"
 #else
 #define BERPS_PAYLOAD_TAG "B"
 #endif
@@ -925,6 +933,52 @@ static int32_t berps_breathe_delta(void)
   return BERPS_BREATHE_AMP - (int32_t)((2 * BERPS_BREATHE_AMP * (phase - half)) / half);
 }
 
+#endif
+#if BERPS_LOAD_MODE == BERPS_LOAD_SQUEEZE
+/* Squeeze (camera test of 1 Dec 2026): every node offers its FIXED fair share,
+   and priority 2 breathes in a trapezoid over BERPS_SQUEEZE_PERIOD_S, phased
+   on the shared corrected clock: BERPS_SQUEEZE_HOLD_S at that share (from the
+   period boundary), a flank up to BERPS_SQUEEZE_PEAK_PKTS, the same hold
+   there, and a flank back down. The peak is what priorities 0 and 1 leave of
+   the lattice cycle: 268 ticks less 2 x 25. At the top the three highest
+   priorities fill the cycle exactly and the strict priority cut refuses
+   everyone below; at the trough all eleven fit, as in FIXED 100. The peak
+   must not exceed what fits: a node that asks for more is cut itself. */
+#ifndef BERPS_SQUEEZE_PERIOD_S
+#define BERPS_SQUEEZE_PERIOD_S 300ULL
+#endif
+#ifndef BERPS_SQUEEZE_HOLD_S
+#define BERPS_SQUEEZE_HOLD_S 60ULL
+#endif
+_Static_assert(BERPS_SQUEEZE_PERIOD_S > 2ULL * BERPS_SQUEEZE_HOLD_S, "squeeze: the two holds must leave time for the flanks");
+#ifndef BERPS_SQUEEZE_PEAK_PKTS
+#define BERPS_SQUEEZE_PEAK_PKTS 218U
+#endif
+/* BERPS_SQUEEZE_CUT_CAM2 (take of 12-01 15:40): 1 = the breather is priority 1
+   and the second camera priority 2 (berps_get_priority() swaps the two boards),
+   and the breather's peak is the whole cycle less the FIRST camera's
+   reservation: at the top the second camera loses its slot as well. */
+#ifndef BERPS_SQUEEZE_CUT_CAM2
+#define BERPS_SQUEEZE_CUT_CAM2 0
+#endif
+#if BERPS_SQUEEZE_CUT_CAM2
+#define BERPS_SQUEEZE_PRIO 1U
+#else
+#define BERPS_SQUEEZE_PRIO 2U
+#endif
+/* Camera reservation (run t1092): 0 = priorities 0 and 1 keep the fair share,
+   as in t1091. Otherwise the packets reserved for each of them; the other
+   nine then share the rest of the cycle, the remainder of that division going
+   one packet each to the highest of them, and the breather's peak is the
+   whole rest. */
+#ifndef BERPS_SQUEEZE_CAM_PKTS
+#define BERPS_SQUEEZE_CAM_PKTS 0U
+#endif
+#ifndef BERPS_SQUEEZE_CAM2_PKTS
+#define BERPS_SQUEEZE_CAM2_PKTS BERPS_SQUEEZE_CAM_PKTS /* priority 1, when it differs from priority 0 */
+#endif
+#define BERPS_SQUEEZE_CYCLE_PKTS 268U /* ticks of the lattice cycle at guard 0 */
+_Static_assert(BERPS_SQUEEZE_CAM_PKTS + BERPS_SQUEEZE_CAM2_PKTS + 9U <= BERPS_SQUEEZE_CYCLE_PKTS, "squeeze: the camera reservation leaves no room for the other nine");
 #endif
 #define RAMP_MIN_PKTS 1U /* one packet: a minimal sensor sample, either build */
 #ifdef __OPTIMIZE_SIZE__
@@ -1027,6 +1081,82 @@ static uint32_t berps_nr_of_test_payload_packets(void)
   uint8_t pri = berps_get_priority();
   uint8_t pkts = (pri < 11U) ? g_pkts_by_prio[pri] : g_pkts_by_prio[10];
   return (pkts < 1U) ? 1U : (uint32_t)pkts;
+
+#elif BERPS_LOAD_MODE == BERPS_LOAD_SQUEEZE
+  uint32_t pkts;
+  uint32_t peak = BERPS_SQUEEZE_PEAK_PKTS;
+#if BERPS_SQUEEZE_CAM_PKTS > 0U
+  {
+    const uint32_t rest = BERPS_SQUEEZE_CYCLE_PKTS - BERPS_SQUEEZE_CAM_PKTS - BERPS_SQUEEZE_CAM2_PKTS;
+    const uint32_t share = rest / 9U;
+    const uint32_t extra = rest - 9U * share;
+    const uint32_t pri = (uint32_t)berps_get_priority();
+#if BERPS_SQUEEZE_CUT_CAM2
+    if (pri == 0U)
+    {
+      pkts = BERPS_SQUEEZE_CAM_PKTS; /* the first camera's reservation */
+    }
+    else if (pri == 2U)
+    {
+      pkts = BERPS_SQUEEZE_CAM2_PKTS; /* the second camera, now below the breather */
+    }
+    else
+    {
+      /* the other nine in priority order: the breather (1) first, then 3..10 */
+      const uint32_t idx = (pri == 1U) ? 0U : (pri - 2U);
+      pkts = share + ((idx < extra) ? 1U : 0U);
+    }
+    peak = rest + BERPS_SQUEEZE_CAM2_PKTS; /* everything the FIRST camera leaves: the second camera is cut at the top */
+#else
+    if (pri < 2U)
+    {
+      pkts = (pri == 0U) ? BERPS_SQUEEZE_CAM_PKTS : BERPS_SQUEEZE_CAM2_PKTS; /* a camera's reservation */
+    }
+    else
+    {
+      pkts = share + (((pri - 2U) < extra) ? 1U : 0U);
+    }
+    peak = rest; /* the breather may take everything the cameras leave */
+#endif
+  }
+#else
+  pkts = (BERPS_FAIR_PKTS * BERPS_LOAD_PCT) / 100U;
+  if ((uint32_t)berps_get_priority() < BERPS_TOPUP_N)
+  {
+    pkts += 1U; /* the void, as in FIXED */
+  }
+#endif
+  if (pkts < 1U)
+  {
+    pkts = 1U;
+  }
+  if ((uint32_t)berps_get_priority() == BERPS_SQUEEZE_PRIO && peak > pkts)
+  {
+    const uint64_t period = BERPS_SQUEEZE_PERIOD_S * 1000000ULL;
+    const uint64_t hold = BERPS_SQUEEZE_HOLD_S * 1000000ULL;   /* each plateau */
+    const uint64_t flank = (period - 2ULL * hold) / 2ULL;      /* each slope */
+    const uint64_t range = (uint64_t)peak - pkts;
+    uint64_t phase = udp_sync_get_corrected_time_us() % period;
+    uint64_t up; /* 0..flank: how far up the slope */
+    if (phase < hold)
+    {
+      up = 0ULL; /* trough: all eleven fit */
+    }
+    else if (phase < hold + flank)
+    {
+      up = phase - hold; /* inhale */
+    }
+    else if (phase < 2ULL * hold + flank)
+    {
+      up = flank; /* peak: the three highest priorities fill the cycle */
+    }
+    else
+    {
+      up = period - phase; /* exhale */
+    }
+    pkts += (uint32_t)((range * up) / flank);
+  }
+  return pkts;
 
 #else /* BERPS_LOAD_BREATHE */
   uint8_t pri = berps_get_priority();
@@ -1170,12 +1300,65 @@ static int berps_test_payload_send(void)
 {
   static uint32_t seq = 0;
   static uint32_t ring_i = 0;
+#if BERPS_CAMERA
+  /* Stand-in for the second (720p30) camera stream, NOT that stream: sends
+     each JPEG chunk BERPS_CAM_DUP_SEND times (the camera module stamps a
+     chunk once; this resends the identical bytes under fresh seq numbers)
+     to roughly double the packet rate while only one real sensor stream
+     exists. The content stays 1080p/15 fps -- no new frames are produced --
+     so this does not meet the two-stream goal; it is a load stand-in only.
+     cam_sink.py drops the repeat by its unchanged chunk index. Set to 1 to
+     disable. */
+#ifndef BERPS_CAM_DUP_SEND
+#define BERPS_CAM_DUP_SEND 1U
+#endif
+  static uint32_t cam_dup_sent = 0U; /* sends done of the chunk currently peeked */
+#endif
 
   if (g_tx_sock < 0)
   {
     return 0; /* berps_test_payload_init() could not open the socket */
   }
   int remaining = (int)berps_nr_of_test_payload_packets();
+#if BERPS_CAMERA
+  /* Camera node: the JPEG chunk ring replaces the synthetic payload. The
+     table value above stays the demand the node announces; the slot carries
+     what the sensor has ready, at most that many frames, and idles when the
+     ring is empty. Bytes 0-27 of every datagram keep the sink's layout (key,
+     seq, send stamp, schedule digest); the schedule blob is not carried
+     (count 0 at byte 28), the camera chunk header and the JPEG follow. */
+  static bool cam_seen = false; /* once a camera node, always: a dead stream idles */
+  const bool cam = berps_camera_stream_active();
+  cam_seen = cam_seen || cam;
+  /* Top-up (12-01): 1 = when the chunks counted at the slot start have gone
+     out and the slot's table value is not used up, the chunks that became
+     ready while the slot was sending go out in the same slot. A frame fills
+     the ring evenly over about 57 ms; without this the ring had to hold a
+     whole cycle of it (t1091: overflow at 230 KB per frame, 89 usable
+     chunks). 0 = one count at the slot start, as before. */
+#ifndef BERPS_CAM_TOPUP
+#define BERPS_CAM_TOPUP 1
+#endif
+#if BERPS_CAM_TOPUP
+  const uint32_t cam_table = (uint32_t)remaining; /* what the slot may carry: the table value */
+#endif
+  if (cam)
+  {
+    uint32_t ready = berps_camera_chunks_ready();
+    /* sends still owed: every ready chunk, less the copies of the first one
+       already out in an earlier slot (a failed second copy leaves it peeked) */
+    uint32_t budget = ready * BERPS_CAM_DUP_SEND - ((ready > 0U) ? cam_dup_sent : 0U);
+    berps_camera_set_budget((uint32_t)remaining, BERPS_CAM_DUP_SEND); /* the table value: the quality controller's cap */
+    if ((uint32_t)remaining > budget)
+    {
+      remaining = (int)budget;
+    }
+  }
+  else if (cam_seen)
+  {
+    remaining = 0; /* the stream stopped: no synthetic load in its place */
+  }
+#endif
   int sent = 0;
   uint64_t sd_cycle;
   uint32_t sd_hash;
@@ -1243,6 +1426,36 @@ static int berps_test_payload_send(void)
       g_shed_window += (uint32_t)remaining;
       break; /* window exhausted: the rest is this cycle's shed load */
     }
+#if BERPS_CAMERA && (BERPS_CAM_DUP_SEND > 1U)
+    /* Duplicate send: the buffer and the chunk are taken here, ahead of the
+       tick wait, so that the copy of a repeat (about 12 us) does not sit
+       between the tick and the send. Single-send builds keep the order they
+       were measured with (below). */
+    uint8_t *buf = g_tx_ring[ring_i];
+    bool cam_repeat = false;
+    if (cam)
+    {
+      uint8_t *chunk = berps_camera_chunk_peek(); /* the oldest ready chunk, key stamped */
+      if (chunk == NULL)
+      {
+        break; /* cannot happen: only this task releases chunks; defensive */
+      }
+      if (cam_dup_sent > 0U)
+      {
+        /* A repeat goes out from the payload ring, under its own sequence
+           number and send stamp: the first copy may still sit in the ETH TX
+           ring with the chunk's own buffer, which must not be re-stamped
+           under it (bug hunt of 10-04). The payload ring's depth protects
+           the repeat as it protects every synthetic frame. */
+        memcpy(buf, chunk, BERPS_TEST_CHUNK);
+        cam_repeat = true;
+      }
+      else
+      {
+        buf = chunk;
+      }
+    }
+#endif
 #if BERPS_TICK_CENTI_US > 0U
     if (((tick_k + 1U) * BERPS_TICK_CENTI_US) > gwidth_centi)
     {
@@ -1263,13 +1476,45 @@ static int berps_test_payload_send(void)
     }
     tick_k++;
 #endif
+#if !(BERPS_CAMERA && (BERPS_CAM_DUP_SEND > 1U))
     uint8_t *buf = g_tx_ring[ring_i];
+#if BERPS_CAMERA
+    bool cam_repeat = false;
+    if (cam)
+    {
+      uint8_t *chunk = berps_camera_chunk_peek(); /* the oldest ready chunk, key stamped */
+      if (chunk == NULL)
+      {
+        break; /* cannot happen: only this task releases chunks; defensive */
+      }
+      if (cam_dup_sent > 0U)
+      {
+        /* A repeat goes out from the payload ring, under its own sequence
+           number and send stamp: the first copy may still sit in the ETH TX
+           ring with the chunk's own buffer, which must not be re-stamped
+           under it (bug hunt of 10-04). The payload ring's depth protects
+           the repeat as it protects every synthetic frame. */
+        memcpy(buf, chunk, BERPS_TEST_CHUNK);
+        cam_repeat = true;
+      }
+      else
+      {
+        buf = chunk;
+      }
+    }
+#endif
+#endif
     memcpy(buf + 4, &seq, 4);
     memcpy(buf + 16, &sd_cycle, 8); /* schedule digest: cycle ... */
     memcpy(buf + 24, &sd_hash, 4);  /* ... and hash, constant across the slot */
-    memcpy(buf + 28, sd_blob, sd_blob_len); /* the schedule itself: count, then
-                                               uid_key/offset/est per candidate
-                                               -- diffable at the sink */
+#if BERPS_CAMERA
+    if (!cam)
+#endif
+    {
+      memcpy(buf + 28, sd_blob, sd_blob_len); /* the schedule itself: count, then
+                                                 uid_key/offset/est per candidate
+                                                 -- diffable at the sink */
+    }
     /* Corrected-time send stamp: the fleet is disciplined to the same server
        the sink runs on, so the receiver can subtract this from its own clock
        and read one-way latency directly. Written per packet, immediately
@@ -1305,9 +1550,46 @@ static int berps_test_payload_send(void)
        never happened -- which is what made the 18.4 % figure so hard to read.
        Sink loss is now a pure wire-loss measure. */
     seq++;
-    ring_i = (ring_i + 1U) % BERPS_TX_RING_N;
+#if BERPS_CAMERA
+    if (cam)
+    {
+      if (cam_repeat)
+      {
+        ring_i = (ring_i + 1U) % BERPS_TX_RING_N; /* the repeat used a payload-ring slot */
+      }
+      /* Same chunk, peeked again next iteration, until it has gone out
+         BERPS_CAM_DUP_SEND times; then it is released like any other. */
+      if (++cam_dup_sent >= BERPS_CAM_DUP_SEND)
+      {
+        berps_camera_chunk_release(); /* the ring keeps the slot until the frame left the ETH ring */
+        cam_dup_sent = 0U;
+      }
+    }
+    else
+#endif
+    {
+      ring_i = (ring_i + 1U) % BERPS_TX_RING_N;
+    }
     sent++;
     remaining--;
+#if BERPS_CAMERA && BERPS_CAM_TOPUP
+    if (cam && remaining == 0 && (uint32_t)sent < cam_table)
+    {
+      /* the chunks that became ready during this slot, as far as the table value reaches */
+      uint32_t ready_now = berps_camera_chunks_ready();
+      uint32_t owed = ready_now * BERPS_CAM_DUP_SEND - ((ready_now > 0U) ? cam_dup_sent : 0U);
+      uint32_t room = cam_table - (uint32_t)sent;
+      remaining = (int)((owed < room) ? owed : room);
+#if BERPS_TICK_CENTI_US > 0U
+      /* they are offered now: the shortfall count at the exit includes them */
+      avail = gwidth_centi / BERPS_TICK_CENTI_US;
+      if (avail > (uint32_t)(sent + remaining))
+      {
+        avail = (uint32_t)(sent + remaining);
+      }
+#endif
+    }
+#endif
   }
 #if BERPS_TICK_CENTI_US > 0U
   if (avail > (uint32_t)sent)

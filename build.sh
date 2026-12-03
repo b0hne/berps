@@ -56,8 +56,8 @@ fi
 export PATH="$GCC_BIN:${MAKE_BIN:+$MAKE_BIN:}$PATH"
 
 SHIM=""
-LOG=$(mktemp)
-cleanup() { rm -f "$LOG"; [ -n "$SHIM" ] && rm -rf "$SHIM"; }
+LOG=${KEEP_LOG:-$(mktemp)}
+cleanup() { [ -z "${KEEP_LOG:-}" ] && rm -f "$LOG"; [ -n "$SHIM" ] && rm -rf "$SHIM"; }
 trap cleanup EXIT
 
 # --- experiment overrides -----------------------------------------------------
@@ -74,6 +74,17 @@ done
 [ -n "${BERPS_IP_SYNC_HOST:-}" ] && DEFS+=("-DBERPS_IP_SYNC_HOST=$BERPS_IP_SYNC_HOST")
 # Bench build (Core/Src/berps_bench.c). Same reason for living off the KNOBS line.
 [ -n "${BERPS_BENCH:-}" ] && DEFS+=("-DBERPS_BENCH=$BERPS_BENCH")
+# the camera knobs (their defaults sit in berps_camera.c and main.c)
+[ -n "${BERPS_CAM_RES_720P:-}" ] && DEFS+=("-DBERPS_CAM_RES_720P=$BERPS_CAM_RES_720P")
+[ -n "${BERPS_CAM_DUP_SEND:-}" ] && DEFS+=("-DBERPS_CAM_DUP_SEND=$BERPS_CAM_DUP_SEND")
+[ -n "${BERPS_SQUEEZE_CAM_PKTS:-}" ] && DEFS+=("-DBERPS_SQUEEZE_CAM_PKTS=$BERPS_SQUEEZE_CAM_PKTS")
+[ -n "${BERPS_SQUEEZE_CAM2_PKTS:-}" ] && DEFS+=("-DBERPS_SQUEEZE_CAM2_PKTS=$BERPS_SQUEEZE_CAM2_PKTS")
+[ -n "${BERPS_CAM_SLOTS:-}" ] && DEFS+=("-DBERPS_CAM_SLOTS=$BERPS_CAM_SLOTS")
+# the fix for a full camera ring: both default to 1 in the sources, 0 gives the old behaviour
+[ -n "${BERPS_CAM_TOPUP:-}" ] && DEFS+=("-DBERPS_CAM_TOPUP=$BERPS_CAM_TOPUP")
+[ -n "${BERPS_CAM_DISCARD_IN_PLACE:-}" ] && DEFS+=("-DBERPS_CAM_DISCARD_IN_PLACE=$BERPS_CAM_DISCARD_IN_PLACE")
+# run t1099, the board that breathes ranks above the second camera: 0 or unset = as before
+[ -n "${BERPS_SQUEEZE_CUT_CAM2:-}" ] && DEFS+=("-DBERPS_SQUEEZE_CUT_CAM2=$BERPS_SQUEEZE_CUT_CAM2")
 [ -n "${BERPS_HELLO:-}" ] && DEFS+=("-DBERPS_HELLO=$BERPS_HELLO")
 [ -n "${BERPS_WAKE_PROBE:-}" ] && DEFS+=("-DBERPS_WAKE_PROBE=$BERPS_WAKE_PROBE")
 [ -n "${BERPS_USER_TASK:-}" ] && DEFS+=("-DBERPS_USER_TASK=$BERPS_USER_TASK")
