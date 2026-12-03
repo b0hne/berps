@@ -1,0 +1,71 @@
+{
+ "_comment": "ST-LINK probe serial -> board, read over SWD by readout.sh on 2026-08-17. Regenerate with readout.sh after a board swap. stlink_fw as last seen; hold needs >= V2J45 (ST-LINK_gdbserver).",
+ "probes": {
+  "0671FF565380535067074355": {
+   "uid_key": "524D80A4",
+   "pri": 0,
+   "ip": "10.100.1.101",
+   "stlink_fw": "V2J39M27"
+  },
+  "066EFF565380535067073558": {
+   "uid_key": "FB2B349C",
+   "pri": 5,
+   "ip": "10.100.1.106",
+   "stlink_fw": "V2J39M27"
+  },
+  "066BFF485082535067145247": {
+   "uid_key": "5063650F",
+   "pri": 2,
+   "ip": "10.100.1.103",
+   "stlink_fw": "V2J39M27"
+  },
+  "066FFF485082535067145242": {
+   "uid_key": "4E862DD5",
+   "pri": 3,
+   "ip": "10.100.1.104",
+   "stlink_fw": "V2J39M27"
+  },
+  "066AFF565380535067073246": {
+   "uid_key": "549AD464",
+   "pri": 4,
+   "ip": "10.100.1.105",
+   "stlink_fw": "V2J39M27"
+  },
+  "066EFF565380535067073757": {
+   "uid_key": "E3152B2F",
+   "pri": 6,
+   "ip": "10.100.1.107",
+   "stlink_fw": "V2J39M27"
+  },
+  "066CFF323334434257105152": {
+   "uid_key": "772DEDD5",
+   "pri": 1,
+   "ip": "10.100.1.102",
+   "stlink_fw": "V2J39M27"
+  },
+  "066FFF565380535067105821": {
+   "uid_key": "96FAD2A6",
+   "pri": 7,
+   "ip": "10.100.1.108",
+   "stlink_fw": "V2J39M27"
+  },
+  "066EFF565380535067073525": {
+   "uid_key": "8E9265B4",
+   "pri": 8,
+   "ip": "10.100.1.109",
+   "stlink_fw": "V2J39M27"
+  },
+  "066FFF485082535067145545": {
+   "uid_key": "C9F3DD9E",
+   "pri": 9,
+   "ip": "10.100.1.110",
+   "stlink_fw": "V2J39M27"
+  },
+  "0668FF485082535067113328": {
+   "uid_key": "C1415974",
+   "pri": 10,
+   "ip": "10.100.1.111",
+   "stlink_fw": "V2J47M34"
+  }
+ }
+}

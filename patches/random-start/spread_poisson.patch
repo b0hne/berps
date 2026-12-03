@@ -1,0 +1,57 @@
+diff --git a/Core/Src/berps_task.c b/Core/Src/berps_task.c
+index 8773583..77266a5 100644
+--- a/Core/Src/berps_task.c
++++ b/Core/Src/berps_task.c
+@@ -57,6 +57,19 @@ _Static_assert(BERPS_CYCLE_LEAD_US < 2000U,
+ #define BERPS_LINK_KICK_TIMEOUT_US 10000000U /* link up + unsynced this long -> restart the link */
+ #define BERPS_MAX_LINK_KICKS 3U              /* then full reset as last resort */
+ 
++/* TEMPORARY (2026-09-25), for the Poisson loss map only; applied and removed again by
++   thesis/recordings/poisson_fill_launch.sh. BERPS_SPREAD_PCT = W: every node starts its
++   burst at a fresh random tick in [0, W % of (cycle - own width)] in EVERY cycle, drawn
++   independently of the other nodes from its UID key and the cycle number (splitmix64),
++   so the eleven starts are a Poisson process conditioned on eleven arrivals and every
++   run is reproducible. What each node OFFERS is untouched: the schedule is built and the
++   digest folded first, and only the local copy of the resulting offset is replaced, so
++   admission, widths and every board's view of the schedule are identical at every W.
++   Measurement knob: at the default (-1) the code below compiles away. */
++#ifndef BERPS_SPREAD_PCT
++#define BERPS_SPREAD_PCT (-1)
++#endif
++
+ static volatile uint32_t g_preslot_lead_us = 0; /* 0 = pre-slot wake disabled */
+ 
+ static volatile bool g_slot_open = false;
+@@ -1603,6 +1616,19 @@ void berps_task(void const *argument)
+             }
+             else
+             {
++#if (BERPS_SPREAD_PCT) >= 0
++                {
++                    /* random start in whole ticks; the burst still ends inside the cycle */
++                    uint32_t width = berps_epoch_plane_get_duration_in_effect();
++                    uint32_t room = (width < BERPS_CYCLE_DUR) ? (BERPS_CYCLE_DUR - width) : 0U;
++                    uint32_t span = (uint32_t)(((uint64_t)room * (uint32_t)(BERPS_SPREAD_PCT)) / 100U);
++                    uint64_t z = (((uint64_t)berps_uid_key()) << 32) ^ sched_cycle ^ 0x9E3779B97F4A7C15ULL;
++                    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
++                    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
++                    z ^= z >> 31;
++                    my_offset = (uint32_t)(z % ((uint64_t)span + 1U));
++                }
++#endif
+                 berps_set_slot_start_us(my_offset);
+                 g_my_slot_next_cycle = true;
+                 g_my_due_builds++;
+diff --git a/build.sh b/build.sh
+index 26d46cf..c4e25f7 100755
+--- a/build.sh
++++ b/build.sh
+@@ -62,7 +62,7 @@ trap cleanup EXIT
+ 
+ # --- experiment overrides -----------------------------------------------------
+ # Numeric/identifier knobs, plus the string tag which needs its own quoting.
+-KNOBS="BERPS_GUARD_US BERPS_GRAZE_CAP_US BERPS_LOAD_MODE BERPS_LOAD_PCT SYNC_ROUNDTRIPS BERPS_SLOT_PROBE BERPS_DWT_PROBE BERPS_MULTIRATE BERPS_PERIOD_TAIL BERPS_DENIAL_DECAY_PCT BERPS_SEED_CONTRACT BERPS_FLEET_N BERPS_SYNC_DSCP BERPS_PACE_HEADROOM_PCT BERPS_TICK_CENTI_US BERPS_VMIN_TICKS BERPS_RAMP_PERIOD_S BERPS_CAMERA BERPS_STAGGER_S BERPS_VMIN_TICKS BERPS_TOPUP_N BERPS_SYNC_AFTER_SLOT BERPS_IDLE_HOLD_EPOCHS"
++KNOBS="BERPS_GUARD_US BERPS_GRAZE_CAP_US BERPS_LOAD_MODE BERPS_LOAD_PCT SYNC_ROUNDTRIPS BERPS_SLOT_PROBE BERPS_DWT_PROBE BERPS_MULTIRATE BERPS_PERIOD_TAIL BERPS_DENIAL_DECAY_PCT BERPS_SEED_CONTRACT BERPS_FLEET_N BERPS_SYNC_DSCP BERPS_PACE_HEADROOM_PCT BERPS_TICK_CENTI_US BERPS_VMIN_TICKS BERPS_RAMP_PERIOD_S BERPS_CAMERA BERPS_STAGGER_S BERPS_VMIN_TICKS BERPS_TOPUP_N BERPS_SYNC_AFTER_SLOT BERPS_IDLE_HOLD_EPOCHS BERPS_SPREAD_PCT"
+ 
+ DEFS=()
+ for v in $KNOBS; do

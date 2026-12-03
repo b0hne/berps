@@ -1,0 +1,106 @@
+diff --git a/Core/Src/berps_task.c b/Core/Src/berps_task.c
+index 8773583..773eca7 100644
+--- a/Core/Src/berps_task.c
++++ b/Core/Src/berps_task.c
+@@ -57,6 +57,16 @@ _Static_assert(BERPS_CYCLE_LEAD_US < 2000U,
+ #define BERPS_LINK_KICK_TIMEOUT_US 10000000U /* link up + unsynced this long -> restart the link */
+ #define BERPS_MAX_LINK_KICKS 3U              /* then full reset as last resort */
+ 
++/* TEMPORARY (2026-11-04), for the final-phase bench only; removed again by the chain
++   that applied it (thesis/recordings/bench_b_chain.sh and its successors).
++   BERPS_PHASE_PCT scales every node's own slot offset toward the cycle boundary,
++   from slotted (100) to simultaneous (0). What each node offers is untouched: the
++   schedule is built and the digest folded first, and only the local copy of the
++   resulting offset is scaled. At the default the code below compiles away. */
++#ifndef BERPS_PHASE_PCT
++#define BERPS_PHASE_PCT 100
++#endif
++
+ static volatile uint32_t g_preslot_lead_us = 0; /* 0 = pre-slot wake disabled */
+ 
+ static volatile bool g_slot_open = false;
+@@ -1603,6 +1613,12 @@ void berps_task(void const *argument)
+             }
+             else
+             {
++#if (BERPS_PHASE_PCT) != 100
++                /* tick counts, so this quantises to whole ticks; at 0 every
++                   board arms on the cycle boundary, where pri 0 always sits */
++                my_offset = (uint32_t)(((uint64_t)my_offset *
++                                        (BERPS_PHASE_PCT)) / 100U);
++#endif
+                 berps_set_slot_start_us(my_offset);
+                 g_my_slot_next_cycle = true;
+                 g_my_due_builds++;
+diff --git a/LWIP/Target/ethernetif.c b/LWIP/Target/ethernetif.c
+index 0eab82f..dabed28 100644
+--- a/LWIP/Target/ethernetif.c
++++ b/LWIP/Target/ethernetif.c
+@@ -66,6 +66,13 @@ void ethernetif_request_link_restart(void)
+ #define TIME_WAITING_FOR_INPUT ( portMAX_DELAY )
+ /* Time to block waiting for transmissions to finish */
+ #define ETHIF_TX_TIMEOUT (5U)
++
++/* TEMPORARY (2026-11-04), for one flow-control run of the final-phase bench only:
++   the PHY advertises symmetric pause and the MAC obeys received PAUSE frames.
++   Removed again by thesis/recordings/bench_b_chain.sh. Compiles away at 0. */
++#ifndef BERPS_ETH_RX_PAUSE
++#define BERPS_ETH_RX_PAUSE 0
++#endif
+ /* USER CODE BEGIN OS_THREAD_STACK_SIZE_WITH_RTOS */
+ /* Stack size of the interface thread */
+ #define INTERFACE_THREAD_STACK_SIZE ( 350 )
+@@ -428,6 +435,20 @@ static void low_level_init(struct netif *netif)
+     return;
+   }
+ 
++#if BERPS_ETH_RX_PAUSE
++  {
++    uint32_t reg = 0U;
++    if (LAN8742.IO.ReadReg(LAN8742.DevAddr, LAN8742_ANAR, &reg) >= 0)
++    {
++      LAN8742.IO.WriteReg(LAN8742.DevAddr, LAN8742_ANAR, reg | LAN8742_ANAR_PO_SYMMETRIC_PAUSE);
++    }
++    if (LAN8742.IO.ReadReg(LAN8742.DevAddr, LAN8742_BCR, &reg) >= 0)
++    {
++      LAN8742.IO.WriteReg(LAN8742.DevAddr, LAN8742_BCR, reg | LAN8742_BCR_RESTART_AUTONEGO);
++    }
++  }
++#endif
++
+   if (hal_eth_init_status == HAL_OK)
+   {
+     PHYLinkState = LAN8742_GetLinkState(&LAN8742);
+@@ -468,6 +489,9 @@ static void low_level_init(struct netif *netif)
+     HAL_ETH_GetMACConfig(&heth, &MACConf);
+     MACConf.DuplexMode = duplex;
+     MACConf.Speed = speed;
++#if BERPS_ETH_RX_PAUSE
++    MACConf.ReceiveFlowControl = ENABLE;
++#endif
+     HAL_ETH_SetMACConfig(&heth, &MACConf);
+ 
+     HAL_ETH_Start_IT(&heth);
+@@ -996,6 +1020,9 @@ void ethernet_link_thread(void const * argument)
+     HAL_ETH_GetMACConfig(&heth, &MACConf);
+     MACConf.DuplexMode = ETH_FULLDUPLEX_MODE;
+     MACConf.Speed = ETH_SPEED_100M;
++#if BERPS_ETH_RX_PAUSE
++    MACConf.ReceiveFlowControl = ENABLE;
++#endif
+     LOCK_TCPIP_CORE();
+     HAL_ETH_SetMACConfig(&heth, &MACConf);
+     HAL_ETH_Start_IT(&heth);
+diff --git a/build.sh b/build.sh
+index 26d46cf..a91bed7 100755
+--- a/build.sh
++++ b/build.sh
+@@ -62,7 +62,7 @@ trap cleanup EXIT
+ 
+ # --- experiment overrides -----------------------------------------------------
+ # Numeric/identifier knobs, plus the string tag which needs its own quoting.
+-KNOBS="BERPS_GUARD_US BERPS_GRAZE_CAP_US BERPS_LOAD_MODE BERPS_LOAD_PCT SYNC_ROUNDTRIPS BERPS_SLOT_PROBE BERPS_DWT_PROBE BERPS_MULTIRATE BERPS_PERIOD_TAIL BERPS_DENIAL_DECAY_PCT BERPS_SEED_CONTRACT BERPS_FLEET_N BERPS_SYNC_DSCP BERPS_PACE_HEADROOM_PCT BERPS_TICK_CENTI_US BERPS_VMIN_TICKS BERPS_RAMP_PERIOD_S BERPS_CAMERA BERPS_STAGGER_S BERPS_VMIN_TICKS BERPS_TOPUP_N BERPS_SYNC_AFTER_SLOT BERPS_IDLE_HOLD_EPOCHS"
++KNOBS="BERPS_GUARD_US BERPS_GRAZE_CAP_US BERPS_LOAD_MODE BERPS_LOAD_PCT SYNC_ROUNDTRIPS BERPS_SLOT_PROBE BERPS_DWT_PROBE BERPS_MULTIRATE BERPS_PERIOD_TAIL BERPS_DENIAL_DECAY_PCT BERPS_SEED_CONTRACT BERPS_FLEET_N BERPS_SYNC_DSCP BERPS_PACE_HEADROOM_PCT BERPS_TICK_CENTI_US BERPS_VMIN_TICKS BERPS_RAMP_PERIOD_S BERPS_CAMERA BERPS_STAGGER_S BERPS_VMIN_TICKS BERPS_TOPUP_N BERPS_SYNC_AFTER_SLOT BERPS_IDLE_HOLD_EPOCHS BERPS_PHASE_PCT BERPS_ETH_RX_PAUSE"
+ 
+ DEFS=()
+ for v in $KNOBS; do

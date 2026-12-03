@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use BERPS or its ideas, please cite the Master's thesis."
+title: "BERPS (Best-Effort Real-time Priority Scheduler)"
+type: software
+authors:
+  - family-names: "Wan-Benkel"
+    given-names: "Sebastian"
+repository-code: "https://github.com/b0hne/berps"
+license: Apache-2.0
+preferred-citation:
+  type: thesis
+  thesis-type: "Master's thesis"
+  title: "BERPS: Decentralized Transmission Scheduling on Commodity Embedded Ethernet"
+  authors:
+    - family-names: "Wan-Benkel"
+      given-names: "Sebastian"
+  institution:
+    name: "University of Rostock"
+  year: 2026
+  month: 12

@@ -1,0 +1,26 @@
+{
+ "_comment": "Channel -> board, verified 2026-08-15 13:37 by unplugging each probe in ascending IP order and watching which channel dropped. Keys are sigrok conn= ids and change on re-plug; the analyzers can also be told apart by activity: 3.3 carries 7 boards, 3.29/3.11 carries 4 (+ the pri-0 twin on D4 once wired). B re-enumerated as conn 3.11 on 2026-08-20; both keys kept.",
+ "3.3": {
+  "D0": "pri 0",
+  "D1": "pri 1",
+  "D2": "pri 2",
+  "D3": "pri 3",
+  "D4": "pri 4",
+  "D5": "pri 5",
+  "D6": "pri 6"
+ },
+ "3.29": {
+  "D0": "pri 7",
+  "D1": "pri 8",
+  "D2": "pri 9",
+  "D3": "pri 10",
+  "D4": "pri 0 (twin)"
+ },
+ "3.11": {
+  "D0": "pri 7",
+  "D1": "pri 8",
+  "D2": "pri 9",
+  "D3": "pri 10",
+  "D4": "pri 0 (twin)"
+ }
+}

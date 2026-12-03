@@ -1,0 +1,28 @@
+# Build output
+Debug/
+Release/
+build/
+*.elf
+*.bin
+*.hex
+*.map
+*.list
+*.o
+*.d
+*.su
+
+# CubeIDE workspace metadata
+.metadata/
+
+# Recordings (hundreds of megabytes per run)
+thesis/
+
+__pycache__/
+
+# Editor and system files
+.DS_Store
+Thumbs.db
+*~
+*.tmp
+*.bak
+*.log
