@@ -25,6 +25,7 @@
 typedef struct
 {
     uint64_t t_raw_us;
+    uint32_t source; /* IPv4 source address of the frame, network byte order */
     uint16_t len;
     uint8_t payload[BERPS_ANNOUNCE_FIFO_PAYLOAD_MAX];
 } berps_announce_fifo_entry_t;
@@ -33,10 +34,22 @@ static berps_announce_fifo_entry_t g_fifo[BERPS_ANNOUNCE_FIFO_DEPTH];
 static volatile uint32_t g_head = 0;  /* producer-owned: next write index */
 static volatile uint32_t g_tail = 0;  /* consumer-owned: next read index  */
 static volatile uint32_t g_drops = 0; /* pushes refused: full or oversize */
+static volatile bool g_open = false;  /* the consumer drains: pushes are taken */
 
 _Static_assert((BERPS_ANNOUNCE_FIFO_DEPTH &
                 (BERPS_ANNOUNCE_FIFO_DEPTH - 1U)) == 0U,
                "depth must be a power of two: indices are masked");
+
+/**
+ * @brief Open the queue (consumer side): from now on pushes are taken.
+ *
+ * Called once by the consumer when it starts to drain every cycle. Announces that arrive
+ * before are not queued and not counted: nobody would take them out.
+ */
+void berps_announce_fifo_open(void)
+{
+    g_open = true;
+}
 
 /**
  * @brief Queue one announce with its raw arrival stamp (producer side).
@@ -46,13 +59,18 @@ _Static_assert((BERPS_ANNOUNCE_FIFO_DEPTH &
  * stamped truth, and the sender repeats every sub-epoch anyway.
  *
  * @param t_raw_us Raw TIM2 arrival time of the frame, microseconds.
+ * @param source   IPv4 source address of the frame, network byte order.
  * @param payload  Announce bytes (UDP payload).
  * @param len      Payload length; must be <= BERPS_ANNOUNCE_FIFO_PAYLOAD_MAX.
- * @return true if queued, false if dropped (counted).
+ * @return true if queued, false if dropped (counted) or the queue is not open yet.
  */
-bool berps_announce_fifo_push(uint64_t t_raw_us, const uint8_t *payload,
+bool berps_announce_fifo_push(uint64_t t_raw_us, uint32_t source, const uint8_t *payload,
                               uint16_t len)
 {
+    if (!g_open)
+    {
+        return false;
+    }
     if (payload == NULL || len > BERPS_ANNOUNCE_FIFO_PAYLOAD_MAX)
     {
         g_drops++;
@@ -67,6 +85,7 @@ bool berps_announce_fifo_push(uint64_t t_raw_us, const uint8_t *payload,
     berps_announce_fifo_entry_t *e =
         &g_fifo[head & (BERPS_ANNOUNCE_FIFO_DEPTH - 1U)];
     e->t_raw_us = t_raw_us;
+    e->source = source;
     e->len = len;
     memcpy(e->payload, payload, len);
     __DMB(); /* entry contents land before the index publishes them */
@@ -81,11 +100,12 @@ bool berps_announce_fifo_push(uint64_t t_raw_us, const uint8_t *payload,
  * buffer must hold BERPS_ANNOUNCE_FIFO_PAYLOAD_MAX bytes.
  *
  * @param[out] t_raw_us Raw TIM2 arrival stamp of the popped packet.
+ * @param[out] source   IPv4 source address of its frame, network byte order.
  * @param[out] payload  Receives the packet bytes (up to PAYLOAD_MAX).
  * @param[out] len      Receives the payload length.
  * @return true if an entry was popped, false if the ring is empty.
  */
-bool berps_announce_fifo_pop(uint64_t *t_raw_us, uint8_t *payload,
+bool berps_announce_fifo_pop(uint64_t *t_raw_us, uint32_t *source, uint8_t *payload,
                              uint16_t *len)
 {
     uint32_t tail = g_tail;
@@ -97,6 +117,7 @@ bool berps_announce_fifo_pop(uint64_t *t_raw_us, uint8_t *payload,
     const berps_announce_fifo_entry_t *e =
         &g_fifo[tail & (BERPS_ANNOUNCE_FIFO_DEPTH - 1U)];
     *t_raw_us = e->t_raw_us;
+    *source = e->source;
     *len = e->len;
     memcpy(payload, e->payload, e->len);
     __DMB(); /* copy completes before the slot is released for reuse */
@@ -107,9 +128,9 @@ bool berps_announce_fifo_pop(uint64_t *t_raw_us, uint8_t *payload,
 /**
  * @brief Number of announces the ring refused since boot (full/oversize).
  *
- * Expected to read 0: the hook queues only once the clock is established
- * and the task drains every cycle. A nonzero value means the consumer
- * stalled for more than 20 sub-epochs and is itself the finding.
+ * Expected to read 0: the hook queues only once the consumer has opened
+ * the queue, and the task drains every cycle. A nonzero value means the
+ * consumer stalled for more than 20 sub-epochs and is itself the finding.
  */
 uint32_t berps_announce_fifo_drop_count(void)
 {

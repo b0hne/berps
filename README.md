@@ -1,5 +1,7 @@
-> **Looking for the version of the Master's thesis?** It is tagged
-> [`thesis`](https://github.com/b0hne/berps/tree/thesis). The `main` branch may have changed since.
+> **This is the branch `statemachine`:** a member of the fleet can take over as time server (Section 6.3.1 of the
+> Master's thesis). It is the last state of that branch; the run `t990` of the thesis used an earlier one, and the
+> later runs `t991` to `t995` led to fixes. The firmware of all other runs is on the tag
+> [`thesis`](https://github.com/b0hne/berps/tree/thesis).
 
 # BERPS: Best-Effort Real-time Priority Scheduler
 
@@ -45,12 +47,25 @@ unique ID. It is hashed (FNV-1a) into a 32-bit key that selects the board's
 host octet and priority from a compiled-in table, and seeds its MAC address.
 One binary flashes to every board; adding a node is one table entry.
 
-**Time comes from a plain NTP server.** Each node runs the NTPv4
-four-timestamp exchange against an ordinary NTP server (in the thesis a Raspberry
-Pi with chrony on a switch port of its own). The arrival timestamp `t4` is
-taken in the receive interrupt, so waiting tasks cannot bias the offset. Each sync
-runs a burst of 8 exchanges and keeps the offset of the one with the lowest round
-trip.
+**Time comes from a plain NTP server, or from a member.** Each node runs the NTPv4
+four-timestamp exchange. The arrival timestamp `t4` is taken in the receive interrupt, so
+waiting tasks cannot bias the offset. Each sync runs a burst of 8 exchanges and keeps the
+offset of the one with the lowest round trip. Nodes can serve time themselves (NTP on port
+123) and say so in their announces (`time_server`). A node asks, in this order:
+
+1. a node that **claims to be the time server**; among several the lowest one (lowest
+   priority, then the smaller UID). A board that is not in the node list claims: it has
+   priority 255, sends no data and is the way to add a dedicated time server. While one
+   claims, the given server is not asked;
+2. the **given time server** (`BERPS_IP_SYNC_HOST`, an ordinary NTP server), while it answers;
+3. after three unanswered attempts in a row, the **fallback**: the two lowest-priority
+   members always serve, and the lowest one heard is asked;
+4. nobody, if the first that applies is the node itself: its own clock is then the fleet's
+   time.
+
+While the given server stays silent and nobody claims, every node asks it again once per
+`BERPS_TIME_SERVER_RETRY_S` (10 s), all at the same cycle, and takes its time over at the
+next epoch boundary, so the fleet returns to it together.
 
 **The grid is derived, not negotiated.** Cycle (33 ms) and epoch (500 ms) are
 compile-time constants identical on every node, so the current index is just
@@ -84,10 +99,11 @@ Announcements never stop, so membership and the shared schedule stay intact
 while parts of the fleet fall silent. When demand fits again, denied nodes
 regain slots the same deterministic way they lost them.
 
-**No time server? Keep going.** After a failed sync burst, a node keeps its last
-offset, keeps sending on it, and retries with single exchanges until one succeeds.
-A node that has never been synchronized starts a grid of its own after three failed
-attempts and keeps asking the server.
+**No time server? Keep going.** A node whose server falls silent keeps its last offset
+(*holdover*), keeps announcing and sending, and asks with single exchanges. If the given
+server stays silent, the fleet moves to the lowest member's time server; that member runs
+on its own clock, and the second-lowest stands by and takes over when the first one's
+announces stop. A node that hears nobody at all runs alone on its own clock.
 
 ## Hardware
 
@@ -112,7 +128,7 @@ from the FreeRTOS heap, so `configTOTAL_HEAP_SIZE` is raised to 64 KB. At the
 
 ```
 Core/Inc/berps_protocol.h    wire format, grid constants, identity seam
-Core/Src/udp_sync.c          clock plane: timebase, NTP client, holdover, grid
+Core/Src/udp_sync.c          clock plane: timebase, choice of the time server, NTP client and server
 Core/Src/berps_task.c        cycle plane: slot wake, send window, schedule rebuild
 Core/Src/berps_epoch_plane.c epoch plane: announces, sync admission, width estimate
 Core/Src/berps_membership.c  peer table, contract sampling, epoch-boundary vote
@@ -163,12 +179,12 @@ mislabeling an hour of data.
 Static `10.100.1.0/24`: boards at `.101`–`.199`, time server at `.100`,
 broadcast `.255`. The runs of the thesis used a Raspberry Pi at `.250` as the time
 server (`BERPS_IP_SYNC_HOST=250`). The mapping lives in `BERPS_NODE_LIST` in
-`Core/Src/berps_protocol.c`; an unknown board falls back to `.200` at the
-lowest priority rather than failing.
+`Core/Src/berps_protocol.c`; an unknown board gets an address from `.200` to
+`.249` (picked by its UID) at the lowest priority, sends no data and claims to be the time server.
 
 | Port | Purpose |
 |---|---|
-| 123 | NTP clock sync (client → server) |
+| 123 | NTP clock sync (client → the given server, or → a member that serves time) |
 | 3191 | membership announces (broadcast) |
 | 3192 | status query endpoint (request/reply) |
 | 9000 | telemetry log stream |
@@ -239,7 +255,7 @@ stat k=524D80A4 pri=0 rank=0 n=11 ep=… sync=1 steady=1 hold=0 scnt=… est=…
 | Field | Meaning |
 |---|---|
 | `n` / `mem` / `rank` | peers this node sees, whether it is a member, its announce rank |
-| `sync` / `steady` / `hold` | clock acquired / ladder relaxed / in holdover on the local clock |
+| `sync` / `steady` / `hold` | clock comes from a time server (0 on the node's own clock, see `tsrc`) / ladder relaxed / the server asked last did not answer |
 | `est` / `used` | announced contract width vs last measured slot runtime (µs) |
 | `dem` / `hdrm` | last cycle's total demand including denied nodes, and worst headroom |
 | `deny` / `fdeny` / `pkill` | denials for this node, fleet-wide, and pending marks killed at epoch end |
@@ -248,6 +264,9 @@ stat k=524D80A4 pri=0 rank=0 n=11 ep=… sync=1 steady=1 hold=0 scnt=… est=…
 | `hookmiss` | sync replies the RX-arrival hook failed to stamp |
 | `stale` / `fut` | announces rejected because the sender's epoch lay behind / ahead of the epoch the copy arrived in |
 | `qdrop` | announces the arrival FIFO refused (ring full or oversize); expected 0 |
+| `tsrc` | clock source: 0 none yet, 1 the given time server, 2 a member's time server, 3 the node's own clock, 4 a server clock that was given up |
+| `tsrv` | what the node declares in its announces: 0 does not serve; 1, 2, 3 serves with its clock from the given server, a member, itself; plus 4 if it claims to be the time server |
+| `tsip` | last octet of the server the node asks for the time, 0 = nobody |
 
 A negative `hdrm` means that overload has happened. An application can read the fill of
 the last cycle locally (`berps_get_fill_percent()`, above 100 = overload), without
@@ -282,7 +301,9 @@ two hours each; the costs and the loss of the time server come from shorter runs
 | `BERPS_TOPUP_N` | `main.c` | 0 (FIXED mode: the k highest priorities offer one packet above the fair share; 4 fills the cycle to its last whole tick at eleven nodes) |
 | `BERPS_MAX_NODES` | `berps_protocol.h` | 16 |
 | `SYNC_ROUNDTRIPS` | `udp_sync.h` | 8 |
-| `SYNC_PROBE_FAILS` | `udp_sync.h` | 1 |
+| `BERPS_SELF_CLOCK_FAILS` | `berps_protocol.h` | 3 (failed attempts in a row before a node turns from the given time server to a member's, or to its own clock) |
+| `BERPS_TIME_SERVER_RETRY_S` | `berps_protocol.h` | 10 (seconds between asking a silent given time server) |
+| `BERPS_TIME_SERVER_COUNT` | `berps_protocol.h` | 2 (lowest-priority members that serve time) |
 
 The geometry is coupled. Announce rank slots are
 `(EPOCH/SUBEPOCH_COUNT − JOIN_WINDOW) / members`: 22.4 ms at 7 nodes, 14.2 ms
@@ -294,7 +315,6 @@ measured took 7.9 ms.
 Known and deliberate:
 
 - **Best-effort, not hard real time.** Deadlines are firm: a late sample is dropped, not retried.
-- **One time server.** The common time comes from one NTP server outside the nodes.
 - **One bottleneck.** The analysis and the measurements treat a single shared port.
 - **Cooperative nodes assumed.** Every announce is taken at face value. A node
   that lies about its priority, its width, or the time can disturb the schedule

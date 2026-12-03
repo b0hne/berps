@@ -2,10 +2,8 @@
  * @file berps_status.c
  * @brief BERPS operator introspection endpoint (the "late-game debugger").
  *
- * Serves one summary line describing the running node — identity, membership
- * view, sync state, and (once the admission counters land) contract-admission
- * statistics. Deliberately pull-based: it costs the medium nothing until
- * queried.
+ * Serves one summary line describing the running node: identity, membership view, clock
+ * state, admission statistics. Pull-based: it costs the medium nothing until queried.
  *
  * Transports:
  *  - UDP :3192 — any datagram requests the line; the reply goes unicast to
@@ -99,27 +97,44 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
  *   rank      announce rank among members; for a non-member the reply
  *             stagger falls back to a UID-derived value
  *   n         member count, including self when mem=1
+ *   ep        current epoch number
  *   mem       1 = holds a rank slot; 0 = announcing in the join window
- *   sync      1 = at least one successful sync (clock valid)
+ *   sync      1 = the clock comes from a time server, the given one or a member's;
+ *             0 on the node's own clock (see tsrc)
  *   steady    1 = sync interval relaxed past one epoch (acquisition done)
+ *   hold      1 = the server asked last did not answer; stays 1 on a node that then
+ *             runs on its own clock
  *   scnt      successful sync bursts since boot
  *   est       announced data-slot width us (max measured + buffer);
  *             what the fleet reserves for this node
  *   hookmiss  sync replies the ISR hook failed to stamp (fallback t4);
  *             nonzero means degraded timestamping
+ *   nberr     lwIP netbuf pool allocation failures; 0 expected
  *   stale     announces rejected: sender epoch behind the arrival epoch
  *   fut       announces rejected: sender epoch ahead of the arrival epoch
  *   qdrop     announces the arrival FIFO refused (full/oversize); 0 expected
  *   deny      cycles this node was a candidate but got no slot
  *   fdeny     fleet-wide denials, from the locally built schedule
- *   pkill     pending carry-overs killed at epoch boundaries (late == lost)
+ *   pkill     deferred marks dropped unserved at epoch boundaries (late == lost)
  *   dem       last built cycle's demand us (> cycle length = overload)
  *   hdrm      worst headroom since boot us (negative = overload happened)
+ *   due       cycles this node was a candidate and got a slot
  *   used      last measured slot runtime us
  *   ovr/ovrmax  zone-2 alarms: sends past width + graze cap / worst excess us
- *   bcnt/bmax   sends grazing into the guard / deepest graze us
+ *   bcnt/bmax   sends past the slot width within the graze cap / deepest graze us
  *   esl       slots taken but 0 packets sent (payload-path stall)
- *   lts       slots lost to an overlapping sync exchange
+ *   lts       reserved key of the line format, always 0
+ *   tsrc      clock source: 0 none yet, 1 the given time server, 2 a member's time
+ *             server, 3 the node's own timer, 4 a server clock that was given up
+ *   tsrv      time-server status the node declares in its announces: 0 does not serve;
+ *             1, 2, 3 serves with its clock from the given server, a member, itself;
+ *             plus 4 if it claims to be the time server (the change flag of the announce is
+ *             not part of it, see tchg)
+ *   tsip      last octet of the server the node asks for the time, 0 = nobody
+ *   tchg      the node's part in a change of the fleet's time: 0 none, 1 it leads (2 with its
+ *             flag up), 3 it follows (4 with its flag up), 5 it has noticed a step of the
+ *             given server's time
+ *   tcn       steps of such a change the node has added to its clock
  *   b         build tag
  *
  * Note: the membership rank/count read crosses tasks without a lock — for
@@ -145,10 +160,10 @@ static int berps_status_fill(char *buf, size_t len, uint8_t *out_rank)
 
     int n = snprintf(buf, len,
                      "stat k=%08lX pri=%u rank=%u n=%u ep=%lu "
-                    //  "sync=%d steady=%d hold=%d scnt=%lu est=%lu hookmiss=%lu "
                      "sync=%d steady=%d hold=%d scnt=%lu est=%lu hookmiss=%lu nberr=%lu stale=%lu fut=%lu qdrop=%lu "
                      "deny=%lu fdeny=%lu pkill=%lu dem=%lu hdrm=%ld due=%lu "
-                     "used=%lu ovr=%lu ovrmax=%lu bcnt=%lu bmax=%lu esl=%lu lts=%lu mem=%d b=%s\r\n",
+                     "used=%lu ovr=%lu ovrmax=%lu bcnt=%lu bmax=%lu esl=%lu lts=%lu mem=%d "
+                     "tsrc=%u tsrv=%u tsip=%u tchg=%u tcn=%lu b=%s\r\n",
                      (unsigned long)berps_uid_key(),
                      (unsigned)berps_epoch_plane_get_node_priority_in_effect(),
                      (unsigned)rank,
@@ -156,9 +171,9 @@ static int berps_status_fill(char *buf, size_t len, uint8_t *out_rank)
                      (unsigned long)grid.epoch,
                      (int)udp_sync_is_synced(),
                      (int)udp_sync_is_steady(),
-                     (int)udp_sync_in_holdover(),
+                     (int)udp_sync_is_probing(),
                      (unsigned long)udp_sync_get_sync_count(),
-                     (unsigned long)BERPS_DUR_TO_US(
+                     (unsigned long)BERPS_TICKS_TO_US(
                          berps_epoch_plane_get_duration_in_effect()),
                      (unsigned long)udp_sync_hook_miss_count(),
                      (unsigned long)lwip_stats.memp[MEMP_NETBUF]->err,
@@ -167,18 +182,23 @@ static int berps_status_fill(char *buf, size_t len, uint8_t *out_rank)
                      (unsigned long)berps_announce_fifo_drop_count(),
                      (unsigned long)berps_get_denied_count(),
                      (unsigned long)berps_schedule_get_denied_total(),
-                     (unsigned long)berps_schedule_get_pending_killed(),
+                     (unsigned long)berps_schedule_get_deferred_killed(),
                      (unsigned long)berps_get_demand_last_us(),
                      (long)berps_get_headroom_min_us(),
-                     (unsigned long)berps_get_due_builds(),
+                     (unsigned long)berps_get_granted_count(),
                      (unsigned long)berps_epoch_plane_get_runtime_last_us(),
                      (unsigned long)berps_epoch_plane_get_overrun_count(),
                      (unsigned long)berps_epoch_plane_get_overrun_max_us(),
-                     (unsigned long)berps_epoch_plane_get_buffer_graze_count(),
-                     (unsigned long)berps_epoch_plane_get_buffer_graze_max_us(),
+                     (unsigned long)berps_epoch_plane_get_graze_count(),
+                     (unsigned long)berps_epoch_plane_get_graze_max_us(),
                      (unsigned long)berps_slots_empty(),
-                     (unsigned long)berps_slots_lost_to_sync(),
+                     0UL,
                      (int)mem,
+                     (unsigned)udp_sync_clock_source(),
+                     (unsigned)udp_sync_time_server_status(),
+                     (unsigned)udp_sync_server_host(),
+                     (unsigned)udp_sync_change_state(),
+                     (unsigned long)udp_sync_changes_done(),
                      BERPS_BUILD_TAG);
 
     return (n > 0 && n < (int)len) ? n : 0;

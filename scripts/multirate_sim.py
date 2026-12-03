@@ -323,7 +323,7 @@ def selftest(n_cycles=40000, seed=1):
         for c in range(1, n_cycles):
             if c % 16 == 0:
                 sched.reset_pending()
-                lib.berps_schedule_reset_pending()
+                lib.berps_schedule_reset_deferred()
             widths = {nd.uid: int(rng.choice([0, 0, 2, 10, 24, 40, 83, 120, 200])) for nd in py_nodes}
             arr = CArr()
             for i, nd in enumerate(py_nodes):
@@ -336,7 +336,7 @@ def selftest(n_cycles=40000, seed=1):
             lib.berps_schedule_sort_nodes(out, cnt)
             offs_c = (ctypes.c_uint32 * 16)()
             total_c = lib.berps_schedule_build(out, cnt, offs_c)
-            lib.berps_schedule_update_pending(out, cnt, offs_c)
+            lib.berps_schedule_update_deferred(out, cnt, offs_c)
             cands = Scheduler.sort(sched.candidates(py_nodes, c))
             offs_p, total_p = Scheduler.build(cands, widths)
             sched.update_pending(cands, offs_p)
@@ -348,7 +348,7 @@ def selftest(n_cycles=40000, seed=1):
                     print(f"  MISMATCH hash_phase={hp} cycle {c}: C {cnt} cands total {total_c}, py {len(cands)} total {total_p}")
         print(f"  selftest hash_phase={hp}: {n_cycles:,} cycles, {'identical' if bad == 0 else f'{bad} mismatches'}"
               f" (C denied {lib.berps_schedule_get_denied_total()}, py {sched.denied_total};"
-              f" killed C {lib.berps_schedule_get_pending_killed()}, py {sched.killed})")
+              f" killed C {lib.berps_schedule_get_deferred_killed()}, py {sched.killed})")
     return bad == 0
 
 

@@ -696,7 +696,9 @@ class AnnounceSource(threading.Thread):
     """Announces on the broadcast port :3191: one contract per node, live.
 
     Records announces.csv, every announce heard:
-      t_unix_us,ip,uid_key,pri,est_us,period,epoch,valid_from
+      t_unix_us,ip,uid_key,pri,est_us,period,epoch,valid_from,time_server
+    (time_server: 0 none, 1 serves and follows the given time server, 2 serves and
+    follows a member, 3 serves on its own clock; +4 the claim; +8 the change flag)
     """
 
     def __init__(self, port=bn.ANNOUNCE_PORT, rec=None):
@@ -721,7 +723,7 @@ class AnnounceSource(threading.Thread):
         out = None
         if self.rec:
             out = self.rec.open("announces.csv")
-            out.write("t_unix_us,ip,uid_key,pri,est_us,period,epoch,valid_from\n")
+            out.write("t_unix_us,ip,uid_key,pri,est_us,period,epoch,valid_from,time_server\n")
         while not self._stop.is_set():
             try:
                 data, (ip, _) = s.recvfrom(256)
@@ -736,7 +738,7 @@ class AnnounceSource(threading.Thread):
             if out:
                 out.write(f"{int(time.time() * 1e6)},{ip},{a['key']:08X},{a['pri']},"
                           f"{a['est_us']},{a['period']},{a['epoch']},"
-                          f"{a['valid_from']}\n")
+                          f"{a['valid_from']},{a['time_server']}\n")
             with self.lock:
                 self.count += 1
                 e = self.nodes.setdefault(a["key"], {
@@ -1366,9 +1368,9 @@ def make_panels():
     class StatusPanel(ttk.Frame):
         """Last status line per board, a few fields parsed out."""
 
-        FIELDS = ("pri", "n", "mem", "sync", "steady", "est", "used", "deny",
-                  "dem", "hdrm", "ovr", "bcnt", "esl", "lts", "stale", "fut",
-                  "qdrop", "b")
+        FIELDS = ("pri", "n", "mem", "sync", "steady", "tsrc", "tsrv", "tsip",
+                  "est", "used", "deny", "dem", "hdrm", "ovr", "bcnt", "esl",
+                  "lts", "stale", "fut", "qdrop", "b")
 
         def __init__(self, master, source, synclog=None):
             super().__init__(master)
@@ -1401,8 +1403,12 @@ def make_panels():
                 tags = ()
                 if age > 12:
                     tags = ("stale",)
-                elif f.get("sync") != "1" or f.get("mem") != "1":
-                    tags = ("bad",)   # no clock, or not a member: needs a look
+                elif ((f.get("tsrc") in ("0", "4")) if "tsrc" in f
+                      else (f.get("sync") != "1")) or f.get("mem") != "1":
+                    # no clock (tsrc 0 none yet, 4 given up; firmware without the key:
+                    # sync=0), or not a member: needs a look. A node on its own clock
+                    # (tsrc 3) reports sync=0 and is healthy.
+                    tags = ("bad",)
                 if self.tree.exists(ip):
                     self.tree.item(ip, values=vals, tags=tags)
                 else:

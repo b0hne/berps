@@ -134,6 +134,9 @@
 #define LWIP_STATS 1
 #define MEMP_NUM_NETBUF    24   /* was lwIP default 2 — far too few for 3 UDP sockets; */
                                 /* a backed-up broadcast socket starved the sync reply  */
+#define ARP_TABLE_SIZE     20   /* lwIP default 10: a node that serves time talks to every */
+                                /* peer (up to 15), the sink and the given time server; an  */
+                                /* evicted sink entry would cost data frames                 */
 
 /* USER CODE END 1 */
 

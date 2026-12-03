@@ -117,7 +117,7 @@ static void bench_fill(uint32_t n, uint32_t ticks, bool mixed)
         }
         /* reverse priority order, so the sort never gets a sorted input */
         g_tpl[i].priority = (uint8_t)(n - 1U - i);
-        g_tpl[i].estimated_duration_ticks = ticks;
+        g_tpl[i].width_ticks = ticks;
         g_tpl[i].period_cycles = mixed ? periods[i] : 1U;
     }
 }
@@ -218,8 +218,8 @@ static uint32_t bench_digest(const berps_node_snapshot_t *cand, uint32_t count,
         }
         uint32_t f[2] = {(offs[i] == BERPS_SCHEDULE_NO_SLOT)
                              ? BERPS_SCHEDULE_NO_SLOT
-                             : BERPS_DUR_TO_US(offs[i]),
-                         BERPS_DUR_TO_US(cand[i].estimated_duration_ticks)};
+                             : BERPS_TICKS_TO_US(offs[i]),
+                         BERPS_TICKS_TO_US(cand[i].width_ticks)};
         const uint8_t *q = (const uint8_t *)f;
         for (uint32_t b = 0; b < sizeof(f); b++)
         {
@@ -273,14 +273,14 @@ static void bench_one(uint32_t n, uint32_t ticks, bool mixed, const char *label)
                 sink += berps_schedule_build(g_cand, n, g_offsets));
     BENCH_STAGE("digest", n, (void)0, sink += bench_digest(g_cand, n, g_offsets));
     BENCH_STAGE("pending", n, (void)0,
-                berps_schedule_update_pending(g_cand, n, g_offsets));
+                berps_schedule_update_deferred(g_cand, n, g_offsets));
     BENCH_STAGE("whole pass", n, memcpy(g_work, g_tpl, n * sizeof(g_tpl[0])),
                 {
                     uint32_t c = berps_schedule_filter_candidates(g_work, n, 7U, g_cand);
                     berps_schedule_sort_nodes(g_cand, c);
                     sink += berps_schedule_build(g_cand, c, g_offsets);
                     sink += bench_digest(g_cand, c, g_offsets);
-                    berps_schedule_update_pending(g_cand, c, g_offsets);
+                    berps_schedule_update_deferred(g_cand, c, g_offsets);
                 });
     (void)sink;
 }

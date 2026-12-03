@@ -45,9 +45,21 @@ board); and delivery must not fall more than 0.5 % below the reference (1.5 % on
 which scatter by 1 % between identical runs) (more is
 fine: the ramps deliver more once fewer slots start late).
 
+A common step across which the boards turn to another time server is the fleet's own doing and
+never DISTURBED: the turn to a member must be continuous and FAILS the profile if it steps; the
+return to the given time server may step (it is another clock) and is printed with the row,
+whose gates are judged as usual.
+With --member-clock (a pass without the given time server: a member of the fleet serves the
+time) nothing outside the fleet can step the clock, so every other common step FAILS the
+profile as well, and `--list-disturbed` prints nothing.
+In every pass a board whose clock jumps by more than 100 ms although it had a clock and did not
+reboot (it changed its time line) fails the profile: 'leaps'.
+The boards gate counts the boards of the node list (scripts/berps_nodes.py); a board outside it
+(a dedicated time server at .200) is reported as 'extra' and does not count.
+
 Exit status 0 if every gate holds, 1 if a gate fails, 2 if nothing fails but a profile was disturbed.
 
-Usage: check_verdict.py <pass folder> [--ref <reference pass folder>]
+Usage: check_verdict.py <pass folder> [--ref <reference pass folder>] [--member-clock]
 """
 import csv
 import os
@@ -57,6 +69,10 @@ import sys
 
 KV = re.compile(r"(\w+)=(\S+)")
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import berps_nodes  # noqa: E402  (the node list: which addresses are fleet boards)
+
+LISTED = {f"{berps_nodes.SUBNET}.{octet}" for octet, _pri in berps_nodes.NODE_TABLE.values()}
 PROFILES = ["fixed", "multirate", "ramp", "rampdouble", "breathe", "churn", "staircase"]
 COUNTERS = ["lts", "lign", "nowin", "late", "sovl", "stale"]
 WRAP = 1 << 32
@@ -86,8 +102,9 @@ def board_counters(path):
         path: 9000.log of a recording.
     Returns:
         (dict counter -> total growth or None if the firmware does not print it,
-         number of boards seen,
-         dict with the user task's figures: share_min, share_mean, lockout_max)
+         number of boards of the node list seen,
+         dict with the user task's figures: share_min, share_mean, lockout_max, and
+         'extra': boards seen that are not in the node list)
     """
     status, user, job = {}, {}, {}
     for ln in open(path, errors="replace"):
@@ -123,30 +140,54 @@ def board_counters(path):
          # many boards run their job on a lead at all (a mixed fleet shows e.g. 5 of 11)
          "jovr": (sum(grow(int(a["jovr"]), int(b["jovr"])) for rows in job.values()
                       for a, b in zip(rows, rows[1:])) if job else None),
-         "on_lead": (sum(1 for rows in job.values() if int(rows[-1].get("lead", 0)) > 0) if job else None)}
-    return totals, len(status), u
+         "on_lead": (sum(1 for rows in job.values() if int(rows[-1].get("lead", 0)) > 0) if job else None),
+         "extra": sum(1 for ip in status if ip not in LISTED)}
+    return totals, sum(1 for ip in status if ip in LISTED), u
+
+
+def offset_step(prev, cur):
+    """Difference of two off= values. The log prints the low 32 bits of the offset.
+
+    Args:
+        prev: earlier off=.
+        cur: later off=.
+    Returns:
+        the step in us, in -2^31 .. 2^31 - 1.
+    """
+    return ((cur - prev + (1 << 31)) % WRAP) - (1 << 31)
 
 
 def time_server_steps(path):
-    """Moments at which the time server stepped, as seen by the fleet.
+    """Moments at which the fleet's clock stepped, and the boards that changed their time line.
 
     Args:
         path: 9000.log of a recording.
     Returns:
-        list of (time of day as text, median step in us, boards that took it).
+        (list of (time of day as text, median step in us, boards that took it, change):
+         change is None if the boards asked the same time server before and after the step,
+         "given" if they turned to the given time server with it, "member" if to a member,
+         list of (time of day as text, board, step in us): clock jumps of more than 100 ms on a
+         board that had a clock and did not reboot)
     """
-    ev, prev = [], {}
+    ev, prev, leaps = [], {}, []
     for ln in open(path, errors="replace"):
         if " cnt=" not in ln or " off=" not in ln:
             continue
         kv = dict(KV.findall(ln))
-        ip, off = kv.get("ip"), int(kv["off"])
+        ip, off, cnt = kv.get("ip"), int(kv["off"]), int(kv["cnt"])
+        src, srv = kv.get("tsrc"), kv.get("tsip")
         if ip in prev:
-            step = off - prev[ip]
-            if 300 <= abs(step) <= 100000:      # larger: a board that rebooted, not the server
+            p_off, p_cnt, p_src, p_srv = prev[ip]
+            step = offset_step(p_off, off)
+            # a node without a clock prints offset 0: its first offset is no jump
+            had_clock = (p_src != "0") if p_src is not None else (p_off != 0)
+            if 300 <= abs(step) <= 100000:
                 h, m, sec = ln[:8].split(":")
-                ev.append((int(h) * 3600 + int(m) * 60 + float(sec), ln[:8], ip, step))
-        prev[ip] = off
+                change = None if srv == p_srv else ("given" if src == "1" else "member")
+                ev.append((int(h) * 3600 + int(m) * 60 + float(sec), ln[:8], ip, step, change))
+            elif abs(step) > 100000 and cnt > p_cnt and had_clock:
+                leaps.append((ln[:8], ip, step))        # cnt kept counting: no reboot, the clock jumped
+        prev[ip] = (off, cnt, src, srv)
     ev.sort()
     out, i = [], 0
     while i < len(ev):
@@ -155,11 +196,15 @@ def time_server_steps(path):
         med = steps[len(steps) // 2]
         same = {e[2] for e in win if abs(e[3] - med) <= 300}
         if len(same) >= 6:
-            out.append((ev[i][1], med, len(same)))
+            changes = [e[4] for e in win if abs(e[3] - med) <= 300 and e[4] is not None]
+            change = None
+            if 2 * len(changes) >= len(same):   # most boards changed their server across the step
+                change = "given" if 2 * changes.count("given") >= len(changes) else "member"
+            out.append((ev[i][1], med, len(same), change))
             i += len(win)
         else:
             i += 1
-    return out
+    return out, leaps
 
 
 def server_rate_ppm(path):
@@ -184,7 +229,7 @@ def server_rate_ppm(path):
             rows.setdefault(kv["ip"], []).append((int(h) * 3600 + int(m) * 60 + float(sec), int(kv["off"])))
     rates = []
     for v in rows.values():
-        drift = sum(b[1] - a[1] for a, b in zip(v, v[1:]) if abs(b[1] - a[1]) <= 100000)
+        drift = sum(offset_step(a[1], b[1]) for a, b in zip(v, v[1:]) if abs(offset_step(a[1], b[1])) <= 100000)
         span = v[-1][0] - v[0][0]
         if span > 30:
             rates.append(drift / span)
@@ -229,9 +274,10 @@ def measure(profile, d):
     except (OSError, AttributeError, ValueError, KeyError) as e:
         print(f"  {profile}: cannot read {d}: {e}")
         return None
+    steps, leaps = time_server_steps(os.path.join(d, "9000.log"))
     r = {"dir": d, "mbit": mbit, "lost": lost, "div": div, "boards": boards, **cnt, **user, "fill": None,
          "per_board": per_board,
-         "steps": time_server_steps(os.path.join(d, "9000.log")),
+         "steps": steps, "leaps": leaps,
          "srv_ppm": server_rate_ppm(os.path.join(d, "9000.log"))}
     if profile == "fixed":
         p = subprocess.run([sys.executable, os.path.join(HERE, "slot_fill_check.py"), d],
@@ -256,19 +302,39 @@ def load_pass(folder):
     return runs
 
 
-def gate(profile, r, ref):
+def outside_steps(r):
+    """Common steps of a run that came from the time server itself.
+
+    Args:
+        r: the run's figures.
+    Returns:
+        the steps across which the boards kept asking the same time server.
+    """
+    return [e for e in r["steps"] if e[3] is None]
+
+
+def gate(profile, r, ref, member_clock=False):
     """List of the gates a run fails.
 
     Args:
         profile: profile name.
         r: the run's figures.
         ref: the reference run's figures, or None.
+        member_clock: the pass ran without the given time server.
     Returns:
         list of strings, empty if every gate holds.
     """
     bad = []
     if r["boards"] != 11:
         bad.append(f"boards {r['boards']}")
+    if r["leaps"]:
+        t, ip, step = max(r["leaps"], key=lambda e: abs(e[2]))
+        bad.append(f"leaps {len(r['leaps'])} (a clock jumped without a reboot, e.g. {ip} by {step:+d} us at {t})")
+    own = [e for e in r["steps"] if e[3] == "member" or (member_clock and e[3] is None)]
+    if own:
+        worst = max(own, key=lambda e: abs(e[1]))
+        bad.append(f"the fleet's clock stepped {len(own)} times (worst {worst[1]:+d} us at {worst[0]}, "
+                   f"{worst[2]} boards): a hand-over that was not continuous")
     if r["lost"] != 0:
         bad.append(f"lost {r['lost']}")
     if r["div"] not in (0,):
@@ -328,13 +394,16 @@ def main():
     list_disturbed = "--list-disturbed" in args
     if list_disturbed:
         args.remove("--list-disturbed")
+    member_clock = "--member-clock" in args
+    if member_clock:
+        args.remove("--member-clock")
     if len(args) != 1:
         raise SystemExit(__doc__)
     folder = args[0]
     runs = load_pass(folder)
     if list_disturbed:
         for p in PROFILES:
-            if runs.get(p) and runs[p]["steps"]:
+            if runs.get(p) and outside_steps(runs[p]) and not member_clock:
                 print(p)
         sys.exit(0)
     ref = load_pass(ref_dir) if ref_dir and os.path.abspath(ref_dir) != os.path.abspath(folder) else {}
@@ -342,7 +411,9 @@ def main():
     head = os.path.join(folder, "head.txt")
     if os.path.exists(head):
         print(open(head).read().rstrip())
-    print(f"reference: {ref_dir if ref else 'none'}\n")
+    print(f"reference: {ref_dir if ref else 'none'}")
+    print("time: " + ("a member of the fleet (no given time server): 'srv ppm' is the reference board's crystal against the fleet's median\n"
+                      if member_clock else "the given time server\n"))
     print(f"  {'profile':<11}{'Mbit/s':>8}{'lost':>6}{'div':>5}{'lts':>5}{'lign':>6}{'nowin':>7}{'late':>7}"
           f"{'sovl':>6}{'stale':>7}{'user % min':>12}{'mean':>7}{'lock-out us':>13}{'srv ppm':>9}{'jovr':>6}{'lead':>6}   gate")
     failed = 0
@@ -355,21 +426,25 @@ def main():
             print(f"  {p:<11} no usable recording                                                          FAIL")
             failed += 1
             continue
-        bad = gate(p, r, ref.get(p))
-        if r["steps"]:
-            worst = max(r["steps"], key=lambda e: abs(e[1]))
+        bad = gate(p, r, ref.get(p), member_clock)
+        outside = outside_steps(r)
+        if outside and not member_clock:
+            worst = max(outside, key=lambda e: abs(e[1]))
             disturbed += 1
             print(f"  {p:<11}{r['mbit']:>8.2f}{r['lost']:>6}{num(r['div']):>5}   DISTURBED, not a verdict on the firmware: "
-                  f"the time server stepped {len(r['steps'])} times (worst {worst[1]:+d} us at {worst[0]}, "
+                  f"the time server stepped {len(outside)} times (worst {worst[1]:+d} us at {worst[0]}, "
                   f"{worst[2]} boards followed); rerun this profile")
             continue
+        back = [e for e in r["steps"] if e[3] == "given"]
         failed += 1 if bad else 0
         fill = "" if r["fill"] is None else ("  slots full" if r["fill"] else "  SLOTS MISSING")
         print(f"  {p:<11}{r['mbit']:>8.2f}{r['lost']:>6}{num(r['div']):>5}{num(r['lts']):>5}{num(r['lign']):>6}"
               f"{num(r['nowin']):>7}{num(r['late']):>7}{num(r['sovl']):>6}{num(r['stale']):>7}"
               f"{num(r['share_min'], '{:.2f}'):>12}{num(r['share_mean'], '{:.2f}'):>7}{num(r['lockout_max']):>13}"
               f"{num(r['srv_ppm'], '{:+.1f}'):>9}{num(r.get('jovr')):>6}{num(r.get('on_lead')):>6}"
-              f"   {'ok' if not bad else 'FAIL: ' + '; '.join(bad)}{fill}")
+              f"   {'ok' if not bad else 'FAIL: ' + '; '.join(bad)}{fill}"
+              + (f"  (+{r['extra']} board(s) outside the node list)" if r.get("extra") else "")
+              + "".join(f"  (return to the given time server at {e[0]}: step {e[1]:+d} us, {e[2]} boards)" for e in back))
     if ref:
         print(f"\n  against the reference ({ref_dir}):")
         print(f"  {'profile':<11}{'Mbit/s':>10}{'user % mean':>16}{'user % min':>16}{'lock-out us':>20}{'late':>14}")

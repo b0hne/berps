@@ -107,11 +107,20 @@ def parse_announce(data):
     centi = 0
     if ver >= 5 and len(data) >= ANNOUNCE_V5_LEN:
         (centi,) = struct.unpack_from(ANNOUNCE_V5_TAIL, data, ANNOUNCE_LEN)
+    # v6 splits the four bytes of the width: width u16, time_server u8, reserved u8.
+    # time_server: 0 none, 1 serves and follows the given time server, 2 serves and
+    # follows a member, 3 serves on its own clock; +4 it claims to be the time server;
+    # from v7 on +8 = the change flag (the node holds the step of a change of the fleet's
+    # time, or has noticed a step of the given server's time).
+    time_server = 0
+    if ver >= 6:
+        time_server = (est >> 16) & 0xFF
+        est &= 0xFFFF
     est_us = (est * centi + 99) // 100 if centi else est
     return {"version": ver, "uid": uid, "key": uid_key(uid), "pri": pri,
             "est_us": est_us, "est_ticks": est if centi else None,
             "tick_centi_us": centi, "epoch": epoch, "valid_from": vfrom,
-            "period": per if per else 1}
+            "period": per if per else 1, "time_server": time_server}
 
 
 def parse_payload(data):

@@ -86,7 +86,18 @@ done
 [ -n "${BERPS_SYNC_APPLY_AT_PASS:-}" ] && DEFS+=("-DBERPS_SYNC_APPLY_AT_PASS=$BERPS_SYNC_APPLY_AT_PASS")
 [ -n "${BERPS_CYCLE_LEAD_US:-}" ] && DEFS+=("-DBERPS_CYCLE_LEAD_US=$BERPS_CYCLE_LEAD_US")
 [ -n "${BERPS_CYCLE_LEAD_MIXED:-}" ] && DEFS+=("-DBERPS_CYCLE_LEAD_MIXED=$BERPS_CYCLE_LEAD_MIXED")
-KNOBS="$KNOBS BERPS_IP_SYNC_HOST BERPS_BENCH BERPS_HELLO BERPS_WAKE_PROBE BERPS_USER_TASK BERPS_IRQ_PRIO_IO BERPS_RX_ISR_STAMP BERPS_SENDER_LEAD_US BERPS_SENDER_WAIT_ABOVE BERPS_SYNC_TAKES_SLOT BERPS_SEND_TIMER_PACED BERPS_SYNC_APPLY_AT_PASS BERPS_CYCLE_LEAD_US BERPS_CYCLE_LEAD_MIXED"
+# While the given time server does not answer, a node asks it again every so many seconds.
+if [ -n "${BERPS_TIME_SERVER_RETRY_S:-}" ]; then
+  [[ "$BERPS_TIME_SERVER_RETRY_S" =~ ^[1-9][0-9]*U?$ ]] \
+    || { echo "!! BERPS_TIME_SERVER_RETRY_S='$BERPS_TIME_SERVER_RETRY_S': whole seconds, at least 1" >&2; exit 1; }
+  DEFS+=("-DBERPS_TIME_SERVER_RETRY_S=$BERPS_TIME_SERVER_RETRY_S")
+fi
+if [ -n "${BERPS_SELF_CLOCK_FAILS:-}" ]; then
+  [[ "$BERPS_SELF_CLOCK_FAILS" =~ ^[1-9][0-9]*U?$ ]] \
+    || { echo "!! BERPS_SELF_CLOCK_FAILS='$BERPS_SELF_CLOCK_FAILS': a whole number of attempts, at least 1" >&2; exit 1; }
+  DEFS+=("-DBERPS_SELF_CLOCK_FAILS=$BERPS_SELF_CLOCK_FAILS")
+fi
+KNOBS="$KNOBS BERPS_IP_SYNC_HOST BERPS_BENCH BERPS_HELLO BERPS_WAKE_PROBE BERPS_USER_TASK BERPS_IRQ_PRIO_IO BERPS_RX_ISR_STAMP BERPS_SENDER_LEAD_US BERPS_SENDER_WAIT_ABOVE BERPS_SYNC_TAKES_SLOT BERPS_SEND_TIMER_PACED BERPS_SYNC_APPLY_AT_PASS BERPS_CYCLE_LEAD_US BERPS_CYCLE_LEAD_MIXED BERPS_TIME_SERVER_RETRY_S BERPS_SELF_CLOCK_FAILS"
 
 if [ ${#DEFS[@]} -gt 0 ]; then
   # The generated Debug/**/subdir.mk hardcodes its whole compile line and offers
@@ -107,6 +118,10 @@ if [ ${#DEFS[@]} -gt 0 ]; then
   # default -- the failure mode this whole mechanism exists to prevent.
   EFF=$(echo | "$GCC_BIN/arm-none-eabi-gcc" -E -dM -x c - -I "$HERE/Core/Inc" \
           -include berps_protocol.h -include udp_sync.h "${DEFS[@]}" 2>/dev/null)
+  # The two headers are preprocessed with Core/Inc alone. If one of them includes a header
+  # from elsewhere (lwIP, the HAL), nothing comes back and every knob would read as lost.
+  [ -n "$EFF" ] || { echo "!! the knob read-back could not preprocess berps_protocol.h / udp_sync.h with -I Core/Inc alone" >&2
+                     echo "   (does one of them include a header outside Core/Inc?)" >&2; exit 1; }
   for v in $KNOBS; do
     eval "val=\${$v:-}"; [ -z "$val" ] && continue
     got=$(sed -n "s/^#define $v \(.*\)$/\1/p" <<<"$EFF" | head -1)

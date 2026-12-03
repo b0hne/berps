@@ -452,7 +452,8 @@ def view_board_counters(d):
         boot_t = None
         for (_, x), (t1, y) in zip(rows, rows[1:]):
             try:
-                rebooted = any(int(y[c]) < int(x[c]) for c in ("cnt", "sync") if c in x and c in y)
+                # cnt only: sync= also falls when a node gives its time server up, which is no reboot
+                rebooted = "cnt" in x and "cnt" in y and int(y["cnt"]) < int(x["cnt"])
                 if rebooted:
                     boot_t = t1
                 fresh = boot_t is not None and (t1 - boot_t) % 86400 <= STARTUP_S

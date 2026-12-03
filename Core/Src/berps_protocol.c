@@ -7,14 +7,9 @@ static uint8_t g_uid[BERPS_UID_LEN];
 static bool g_uid_ready = false;
 
 /**
- * @brief Read this node's 96-bit hardware UID (cached after first read).
+ * @brief This node's identity: the chip's 96-bit unique ID. The only chip-specific identity code.
  *
- * Copies the STM32 unique device ID (wafer X/Y, wafer number, lot) from
- * STM32_UID_BASE_ADDRESS into a static cache on first call, then serves all
- * callers from the cache. The UID is BERPS's node identity: ordering
- * tie-breaker, announce-slot rank, and phase hash all derive from it.
- *
- * @param[out] uid Buffer receiving BERPS_UID_LEN bytes.
+ * @param[out] uid receives BERPS_UID_LEN bytes.
  */
 void berps_get_uid(uint8_t uid[BERPS_UID_LEN])
 {
@@ -32,25 +27,23 @@ void berps_get_uid(uint8_t uid[BERPS_UID_LEN])
     memcpy(uid, g_uid, BERPS_UID_LEN);
 }
 
+/** @brief 32-bit FNV-1a hash of the UID: the short name of a node in tables and logs. */
 uint32_t berps_uid_key(void)
 {
     uint8_t uid[BERPS_UID_LEN];
     berps_get_uid(uid);
-    uint32_t h = 2166136261u;            /* FNV-1a offset basis */
+    uint32_t h = 2166136261u;
     for (uint32_t i = 0; i < BERPS_UID_LEN; i++)
     {
         h ^= uid[i];
-        h *= 16777619u;                  /* FNV prime */
+        h *= 16777619u;
     }
     return h;
 }
 
-/* Per-board config, keyed by the UID hash (berps_uid_key).
-   priority: 0 = highest (earliest slot, kept under overload); larger = lower.
-   Board 5 (RMA) absent; an unmapped board -> .200, priority 255 (lowest).
-
-   One list, three uses: the table, the range assertions, and the uniqueness
-   check below. Add or retire a board here and nowhere else. */
+/* The boards of the fleet: UID key, host octet of the IP address, priority (0 = highest).
+   A board that is not listed gets priority 255 and an address from .200 to .249, picked by
+   its UID key. */
 #define BERPS_NODE_LIST     \
     X(0x524D80A4, 101, 0)   \
     X(0x772DEDD5, 102, 1)   \
@@ -74,19 +67,15 @@ static const berps_node_cfg_t g_node_cfg[] = {
 _Static_assert(sizeof(g_node_cfg) / sizeof(g_node_cfg[0]) <= BERPS_MAX_NODES,
                "more mapped boards than the epoch geometry admits");
 
-/* Each entry must stay inside the mappable host range: .100 is the server and
-   .200 is the unmapped marker, so a board claiming either would be invisible
-   as a fault. Priority 255 is likewise reserved for unmapped. */
+/* .100 is the sink; .200 to .249 and priority 255 mark an unlisted board. */
 #define X(k, o, p)                                                        \
     _Static_assert((o) > 100 && (o) < 200, "host octet outside .101-.199"); \
     _Static_assert((p) < 255, "priority 255 is reserved for unmapped boards");
 BERPS_NODE_LIST
 #undef X
 
-/* Uniqueness, enforced by the compiler: a switch may not carry two identical
-   case labels (C11 6.8.4.2p3), so a duplicated UID key or host octet fails the
-   build instead of surfacing as two boards answering to one address. Never
-   called; static inline keeps it out of the image and out of -Wunused. */
+/* Never called: a duplicated key or octet in the list makes two equal case labels, which
+   does not compile. */
 static inline void berps_cfg_is_unique(uint32_t key, uint8_t octet)
 {
     switch (key)
@@ -107,6 +96,7 @@ static inline void berps_cfg_is_unique(uint32_t key, uint8_t octet)
     }
 }
 
+/** @brief This board's entry in the list, or NULL. */
 static const berps_node_cfg_t *berps_find_cfg(void)
 {
     uint32_t k = berps_uid_key();
@@ -121,15 +111,9 @@ static const berps_node_cfg_t *berps_find_cfg(void)
 }
 
 /**
- * @brief Per-board IPv4 address, derived from the hardware UID.
+ * @brief This board's IPv4 address: the fixed subnet plus the host octet of its list entry.
  *
- * Subnet is fixed (BERPS_IP_0..2); the host octet is BERPS_IP_HOST_BASE plus a
- * UID-derived offset, so identical firmware on every board takes a distinct
- * address. Range is .101..200 (avoids the server .100 and broadcast .255).
- * Collision risk over a handful of boards is low but not zero -- verify via
- * the status listener's source-IP column.
- *
- * @param[out] ip Receives the four address octets.
+ * @param[out] ip receives the four octets.
  */
 void berps_get_ip(uint8_t ip[4])
 {
@@ -137,44 +121,53 @@ void berps_get_ip(uint8_t ip[4])
     ip[0] = BERPS_IP_0;
     ip[1] = BERPS_IP_1;
     ip[2] = BERPS_IP_2;
-    ip[3] = (c != NULL) ? c->octet : 200u;   /* unmapped -> stands out */
+    ip[3] = (c != NULL) ? c->octet : (uint8_t)(200u + (berps_uid_key() % 50u));
 }
 
+/** @brief This board's priority from the list; 0 = highest, 255 = not listed. */
 uint8_t berps_get_priority(void)
 {
     const berps_node_cfg_t *c = berps_find_cfg();
-    return (c != NULL) ? c->priority : 255u;    /* unmapped -> lowest */
+    return (c != NULL) ? c->priority : 255u;
 }
 
 /**
- * @brief Every grid quantity BERPS derives from one timestamp, in one place.
+ * @brief The election order of the time servers: is node A lower than node B?
  *
- * Two grids share the corrected clock, and they answer different questions:
+ * The lowest node wins an election. Lower means the lower priority, which is the larger
+ * priority value; among equal priorities the smaller UID.
  *
- *   SCHEDULING (cycle-anchored). `epoch` is the epoch owning the CYCLE's
- *   start, not the instant t: a cycle straddling an epoch boundary belongs
- *   wholly to the epoch its start lies in. Every node computes the same
- *   cycle for any instant inside it, so every node computes the same epoch,
- *   whatever its slot offset. Everything compared across nodes or across
- *   tasks lives here: contract activation, membership promotion and
- *   liveness, valid_from gates, the announce staleness check. Deriving
- *   these from t itself cost 3.17 % digest divergence on e213 -- one cycle
- *   per epoch boundary, the fleet split two ways by wake phase.
+ * @param priority_a priority of A.
+ * @param uid_a      UID of A.
+ * @param priority_b priority of B.
+ * @param uid_b      UID of B.
+ * @return true if A is lower than B.
+ */
+bool berps_election_is_lower(uint8_t priority_a, const uint8_t uid_a[BERPS_UID_LEN],
+                             uint8_t priority_b, const uint8_t uid_b[BERPS_UID_LEN])
+{
+    if (priority_a != priority_b)
+    {
+        return priority_a > priority_b;
+    }
+    return memcmp(uid_a, uid_b, BERPS_UID_LEN) < 0;
+}
+
+/**
+ * @brief Every grid index of one instant.
  *
- *   ANNOUNCE CADENCE (wall-clock). `wall_epoch` and the sub-epoch fields
- *   partition each wall-clock epoch into SUBEPOCH_COUNT announce windows.
- *   They time the epoch plane's sends and nothing else; they are never
- *   compared against `epoch` and never sent to a peer as an epoch number.
+ * Two grids share the clock and answer different questions:
  *
- * The sub-epochs nest exactly: the remainder of EPOCH_US / SUBEPOCH_COUNT
- * goes to the LAST sub-epoch of each epoch (2 us today; the scheme tolerates
- * arbitrary remainders), so the last one ends exactly at the epoch's end and
- * the absolute `subepoch` index advances by exactly SUBEPOCH_COUNT per
- * epoch. The old free-running t / SUBEPOCH_US grid gained 2 us on the epoch
- * grid every epoch and wrapped their relative phase every 11.6 hours.
+ *  - Scheduling: `cycle`, and `epoch` = the epoch the CYCLE STARTS in. A cycle that straddles
+ *    an epoch boundary belongs wholly to the epoch of its start, so every node gets the same
+ *    epoch for the same cycle. Everything compared between nodes uses this epoch: contract
+ *    hand-over, membership, the epoch number in an announce.
+ *  - Announce timing: `wall_epoch` and the sub-epoch fields divide each wall-clock epoch into
+ *    BERPS_SUBEPOCH_COUNT announce windows. The last one takes the division remainder, so
+ *    the windows nest exactly into epochs.
  *
- * @param t_us Corrected-clock timestamp in microseconds.
- * @return All grid indices and bounds for the instant t_us.
+ * @param t_us corrected time in microseconds.
+ * @return the indices and bounds for t_us.
  */
 berps_grid_t berps_grid_at(uint64_t t_us)
 {
@@ -187,7 +180,7 @@ berps_grid_t berps_grid_at(uint64_t t_us)
     g.wall_epoch = t_us / (uint64_t)BERPS_EPOCH_US;
     uint64_t wall_start = g.wall_epoch * (uint64_t)BERPS_EPOCH_US;
     uint64_t s = (t_us - wall_start) / (uint64_t)BERPS_SUBEPOCH_US;
-    if (s >= BERPS_SUBEPOCH_COUNT) /* remainder tail -> still the last one's */
+    if (s >= BERPS_SUBEPOCH_COUNT) /* the remainder belongs to the last sub-epoch */
     {
         s = BERPS_SUBEPOCH_COUNT - 1U;
     }

@@ -24,21 +24,25 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "lwip/netif.h"
+#include "lwip/sockets.h"
+#include "lwip/inet.h"
+#include "lwip/etharp.h"
+#include "lwip/tcpip.h"
+#include "berps_protocol.h"
 #include "berps_task.h"
 #include "berps_status.h"
 #include "berps_bench.h"
 #if BERPS_BENCH
-/* Bench build only. Compiled in here rather than added to the generated
-   subdir.mk files under Debug/, which CubeIDE owns and regenerates. */
-#include "berps_bench.c"
+#include "berps_bench.c" /* compiled in here: the generated makefiles do not list it */
 #endif
-#include "udp_sync.h"          /* udp_sync_worker + the sender's sync getters */
-#include "berps_epoch_plane.h" /* berps_epoch_plane_task */
-#include "berps_membership.h"    /* rejection counters for the :9000 line */
-#include "berps_announce_fifo.h" /* arrival-FIFO drop counter */
-#include "berps_camera.h"      /* bonus track: OV5640 bring-up, inert unless BERPS_CAMERA=1 */
+#include "udp_sync.h"
+#include "berps_epoch_plane.h"
+#include "berps_membership.h"
+#include "berps_announce_fifo.h"
+#include "berps_camera.h"
 
 #include <stdio.h>
+#include <string.h>
 
 extern struct netif gnetif;
 
@@ -52,10 +56,7 @@ extern struct netif gnetif;
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 /**
- * @brief FreeRTOS stack-overflow trap: parks the core with the culprit named.
- *
- * With configCHECK_FOR_STACK_OVERFLOW=2 the kernel calls this on detection;
- * suspend the debugger here and read pcTaskName.
+ * @brief FreeRTOS stack-overflow hook: stop here with the culprit's name in pcTaskName.
  */
 void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
 {
@@ -72,8 +73,6 @@ void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
 
-#define UDP_LOG 1
-#define BERPS_STATUS_ENABLE 1 /* introspection endpoint (:3192 + UART 's') */
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
@@ -87,8 +86,6 @@ PCD_HandleTypeDef hpcd_USB_OTG_FS;
 osThreadId defaultTaskHandle;
 /* USER CODE BEGIN PV */
 osThreadId berpsTaskHandle;
-osMessageQId appToBerpsQueueHandle;
-osMessageQId berpsToAppQueueHandle;
 osMutexId g_uart_mutex_id = NULL;
 osMutexDef(uartMutex);
 
@@ -104,13 +101,14 @@ static void MX_TIM2_Init(void);
 void StartDefaultTask(void const * argument);
 
 /* USER CODE BEGIN PFP */
-static void berps_log_task(void const *argument); /* :9000 printer, defined after main() */
+static void berps_log_task(void const *argument);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
 #if BERPS_DWT_PROBE
+/* send-path cost probe: cycle counts of the stack and driver legs of a data frame */
 volatile uint32_t g_dwt_gate = 0U;
 volatile uint32_t g_dwt_pkts = 0U;
 volatile uint32_t g_dwt_llo = 0U;
@@ -118,38 +116,26 @@ volatile uint64_t g_dwt_tot_cy = 0U;
 volatile uint64_t g_dwt_llo_cy = 0U;
 volatile uint64_t g_dwt_hal_cy = 0U;
 volatile uint64_t g_dwt_tx_cy = 0U;
-
 #endif
 
 #if BERPS_USER_TASK
-/* Stand-in for user code: see BERPS_USER_TASK in berps_protocol.h. Every counter
-   is a single 32-bit word written only by the user task, so the printer, which
-   preempts it, never reads a torn value. Microseconds, cumulative since the
-   task started (wraps after 71 min; the reader differences modulo 2^32), except
-   gmax, which the printer clears: it is the longest lock-out since the last line. */
+/* What the stand-in for user code got. Each counter is one 32-bit word written by the user
+   task only; microseconds, cumulative, except gap_max, which the log task clears per line. */
 #define BERPS_USER_GAP_BINS 10U
 static const uint32_t k_user_gap_edge_us[BERPS_USER_GAP_BINS - 1U] = {
     10U, 50U, 100U, 250U, 500U, 1000U, 2000U, 4000U, 8000U};
-static volatile uint32_t g_user_run_us = 0U;     /* CPU time the task had */
-static volatile uint32_t g_user_gap_us = 0U;     /* time it was locked out */
-static volatile uint32_t g_user_gaps = 0U;       /* lock-outs */
-static volatile uint32_t g_user_gap_max_us = 0U; /* longest lock-out since the last line */
+static volatile uint32_t g_user_run_us = 0U;
+static volatile uint32_t g_user_gap_us = 0U;
+static volatile uint32_t g_user_gaps = 0U;
+static volatile uint32_t g_user_gap_max_us = 0U;
 static volatile uint32_t g_user_gap_bin[BERPS_USER_GAP_BINS];
 
 /**
- * @brief Stand-in for user code: spins at the lowest priority and books its own CPU time.
+ * @brief Stand-in for user code: spins at idle priority and books its own CPU time.
  *
- * Reads the DWT cycle counter in a tight loop. Two consecutive reads less than
- * 1 us apart mean the loop ran undisturbed, and the difference is booked as the
- * task's own time. Anything longer means an interrupt or another task had the
- * core in between: the difference is booked as a lock-out, counted, put into a
- * histogram (<10 <50 <100 <250 <500 <1000 <2000 <4000 <8000 >=8000 us) and
- * compared against the running maximum. One undisturbed iteration is a few dozen
- * cycles with the caches on, far below the 216 cycles of 1 us, and no handler
- * returns in under 1 us, so the threshold separates the two cleanly. Sub-us
- * remainders are carried, so neither total drifts. Never blocks and never
- * returns; a lock-out longer than 2^32 cycles (19.9 s at 216 MHz) would be
- * mis-measured and does not occur.
+ * Reads the cycle counter in a tight loop. Two reads less than 1 us apart: the loop ran
+ * undisturbed, the time is its own. More: something else had the core; the gap is booked as
+ * a lock-out (total, count, maximum, histogram).
  *
  * @param argument unused.
  */
@@ -197,8 +183,7 @@ static void berps_user_task(void const *argument)
         bin++;
       }
       g_user_gap_bin[bin]++;
-      /* the bookkeeping above is this task's own time, and at -O0 it can pass
-         1 us: book it as such instead of letting it show up as the next gap */
+      /* the bookkeeping above is this task's own time */
       now = DWT->CYCCNT;
       run_rem += now - last;
       last = now;
@@ -299,16 +284,11 @@ int main(void)
   defaultTaskHandle = osThreadCreate(osThread(defaultTask), NULL);
 
   /* USER CODE BEGIN RTOS_THREADS */
-  /* add threads, ... */
 #if BERPS_BENCH
-  /* Bench build: time the schedule derivation with nothing else running,
-     print, and halt. Lives inside a USER CODE block because the code
-     generator drops anything placed outside one (2026-09-20). */
-  berps_bench_run();
+  berps_bench_run(); /* times the schedule derivation, prints, halts */
 #endif
 #if BERPS_HELLO == 1
-  /* Hello world: clock tree and GPIO are up, nothing else. No RTOS, no lwIP,
-     no MAC, no PHY access: the link is whatever the PHY's straps give it. */
+  /* clock tree and GPIO only: no RTOS, no network */
   for (;;)
   {
     HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);
@@ -316,10 +296,7 @@ int main(void)
   }
 #endif
 #if BERPS_HELLO == 4
-  /* Sleeping hello world: same clock tree and PLL as BERPS_HELLO=1, but the core
-     waits in WFI and wakes only for the 1 kHz tick, so it draws far less while
-     radiating the same clocks. Separates CURRENT from CLOCK as the cause of the
-     216 MHz link failures (2026-09-20). */
+  /* as BERPS_HELLO 1, but the core sleeps between ticks */
   for (;;)
   {
     HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);
@@ -331,49 +308,30 @@ int main(void)
   }
 #endif
 
-  /*
-   * BERPS task:
-   * Higher-priority worker task. It is woken by the TIM2 CH2 output-compare
-   * interrupt at the configured slot start time.
-   */
+  /* The tasks of a node and their priorities:
+       sender (defaultTask)  High         sends the node's slot; blocked between slots and ticks
+       cycle task            AboveNormal  one job per cycle at the lead point
+       sync worker           Normal       NTP bursts
+       epoch task            Normal       announces, sync admission
+       status, log           Normal       introspection
+       user task             Idle         stand-in for user code (BERPS_USER_TASK) */
   osThreadDef(berpsTask, berps_task, osPriorityAboveNormal, 0, 512);
   berpsTaskHandle = osThreadCreate(osThread(berpsTask), NULL);
 
-  /*
-   * Clock-sync worker:
-   * Low-priority blocking worker. epoch-plane task triggers it via udp_sync_request();
-   * it runs the blocking timestamp exchange off the scheduler's critical path
-   * and publishes the offset. Self-registers its handle on first run.
-   */
   osThreadDef(syncTask, udp_sync_worker, osPriorityNormal, 0, 640);
   osThreadCreate(osThread(syncTask), NULL);
 
-  /* The epoch plane: announces, sync admission, width estimate (berps_epoch_plane.c). */
   osThreadDef(epochPlaneTask, berps_epoch_plane_task, osPriorityNormal, 0, 512);
   osThreadCreate(osThread(epochPlaneTask), NULL);
 
-  /* Cycle timing lives on TIM2 compare channels (CH2 wake, CH4 boundary
-   * probe); berps_task arms them at runtime, nothing to start here. */
-
-#if BERPS_STATUS_ENABLE
   osThreadDef(statusTask, berps_status_task, osPriorityNormal, 0, 512);
-  berps_status_uart_rx_init(); /* UART side of the introspection endpoint */
+  berps_status_uart_rx_init();
   osThreadCreate(osThread(statusTask), NULL);
-#endif
 
-  /* :9000 printer, off the sender (2026-09-22). The sender printed its five
-     status lines itself, at Normal, between its slots, and on a node whose
-     slot fills the cycle there are 22 us between its last tick and the next
-     slot start. The burst ran into that gap: on the ramps .101 started 49
-     and 51 slots late per two hours, 5-8 ticks each, one per published sync
-     result, every 9.2 s. */
   osThreadDef(logTask, berps_log_task, osPriorityNormal, 0, 512);
   osThreadCreate(osThread(logTask), NULL);
 
 #if BERPS_USER_TASK
-  /* Stand-in for user code, below everything else. It shares the idle priority
-     with the FreeRTOS idle task, which yields at once while another task of its
-     priority is ready (configIDLE_SHOULD_YIELD), so it gets all that is left. */
   osThreadDef(userTask, berps_user_task, osPriorityIdle, 0, 256);
   osThreadCreate(osThread(userTask), NULL);
 #endif
@@ -515,8 +473,8 @@ static void MX_TIM2_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN TIM2_Init 2 */
-  /* CH4: pre-slot lead wake (berps_wait_slot with lead_us > 0). Same TIMING mode as CH1-3;
-     armed on demand via DIER, so no HAL_TIM_OC_Start is needed. */
+  /* CH4: cycle boundary and lead point. Same timing mode as CH1-3; all four are armed at
+     run time through DIER. */
   if (HAL_TIM_OC_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_4) != HAL_OK)
   {
     Error_Handler();
@@ -662,6 +620,13 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+/**
+ * @brief Write to the debug UART (shared by several tasks).
+ *
+ * @param buf text.
+ * @param len its length.
+ */
 void berps_uart_write(const uint8_t *buf, int len)
 {
   if (len <= 0)
@@ -679,37 +644,20 @@ void berps_uart_write(const uint8_t *buf, int len)
   }
 }
 
-/* Frames a slot planned but never put on the wire, by the exit that dropped
-   them. None of these exits was counted before, which left the fleet's last
-   0.012 % shortfall invisible (2026-09-19). Cumulative, printed on the
-   :9000 line after b=; written only by the sender task, read by the :9000
-   printer (single 32-bit words, never torn). */
-static uint32_t g_shed_window = 0U; /* berps_can_send() closed the window */
-static uint32_t g_shed_border = 0U; /* the next tick would cross the slot border */
-static uint32_t g_shed_ring = 0U;   /* sendto failed: TX ring full */
-static uint32_t g_late_slots = 0U;  /* slots whose first frame could not take tick 0 */
-static uint32_t g_first_after_sync = 0U; /* slots that were the first after a new sync result */
-static uint32_t g_late_after_sync = 0U;  /* ... and of those, the ones that started late */
-static uint32_t g_late_us_max = 0U;      /* worst start past the grid origin, late slots only */
-static uint32_t g_no_window = 0U;        /* lead wakes whose window never opened (no frame tried) */
-/* Ticks of a granted slot that carried no frame although one was offered: the
-   slot's width in ticks, capped at the offered count, minus the frames sent.
-   Exact, on the board, whatever the exit (a late start, a shed border, a
-   full ring); a slot missed outright is not in here, skp= counts it. */
-static uint32_t g_unsent_ticks = 0U;
+/* ====================================================================================
+ * The application stand-in. BERPS itself ends at the send window; what follows is the
+ * test application of the bench: a load profile that says how many frames the node wants
+ * to send per slot, a sender that puts them on the tick lattice, and the log stream.
+ * ==================================================================================== */
 
-#if UDP_LOG
-#include "lwip/sockets.h"
-#include "lwip/inet.h"
-#include "lwip/etharp.h" /* etharp_find_addr / etharp_request: the sink's ARP entry */
-#include "lwip/tcpip.h"  /* LOCK_TCPIP_CORE around the ARP table */
-#include "berps_protocol.h" /* berps_get_uid, BERPS_UID_LEN */
+/* ------------------------------------------------------------------ the :9000 log socket */
 
 #define BERPS_LOG_PORT 9000
 
 static int g_log_sock = -1;
 static struct sockaddr_in g_log_addr;
 
+/** @brief Open the broadcast socket of the :9000 log stream. */
 static void berps_log_init(void)
 {
   g_log_sock = socket(AF_INET, SOCK_DGRAM, 0);
@@ -726,116 +674,76 @@ static void berps_log_init(void)
   memset(&g_log_addr, 0, sizeof(g_log_addr));
   g_log_addr.sin_family = AF_INET;
   g_log_addr.sin_port = htons(BERPS_LOG_PORT);
-  g_log_addr.sin_addr.s_addr = inet_addr("10.100.1.255"); /* subnet broadcast */
+  g_log_addr.sin_addr.s_addr = inet_addr(BERPS_BCAST_IP);
 }
 
+/**
+ * @brief Send one log line. The buffer must stay untouched until the frame has left: the
+ *        stack sends it without copying.
+ *
+ * @param s   the line.
+ * @param len its length.
+ */
 static void berps_log(const char *s, int len)
 {
   if (g_log_sock >= 0 && len > 0)
   {
-    sendto(g_log_sock, s, len, 0,
-           (struct sockaddr *)&g_log_addr, sizeof(g_log_addr));
+    sendto(g_log_sock, s, len, 0, (struct sockaddr *)&g_log_addr, sizeof(g_log_addr));
   }
 }
-#define BERPS_LOAD_QUIET 0   /* announce only              -> tag Q  */
-#define BERPS_LOAD_RAMP 1    /* triangular 1..RAMP_MAX     -> tag L  */
-#define BERPS_LOAD_FIXED 2   /* uniform PCT% of fair share -> tag F90/F50 */
-#define BERPS_LOAD_GRADED 3  /* static per-priority counts -> tag G  */
-#define BERPS_LOAD_BREATHE 4 /* graded base + breathing cameras + greedy tail -> tag B */
 
-/* Multi-rate contracts. Off by default: with BERPS_MULTIRATE unset every node
-   keeps period 1 and berps_schedule_is_due() returns true unconditionally,
-   which is what every capture up to e189 measured.
+/* ------------------------------------------------------------------ the load profile */
 
-   Set to 1 and each node announces a period from the table below. Peers learn
-   it from the announce (berps_protocol.h), the majority vote treats a changed
-   period as a changed contract, and berps_schedule_is_due() admits a node only
-   on the cycles where (cycle % period) equals its UID hash phase. The member
-   set of the schedule then varies from cycle to cycle, which nothing has
-   exercised on hardware.
+#define BERPS_LOAD_QUIET 0   /* nothing                                      tag Q   */
+#define BERPS_LOAD_RAMP 1    /* triangle 1..RAMP_MAX_PKTS, fleet in step     tag L   */
+#define BERPS_LOAD_FIXED 2   /* BERPS_LOAD_PCT percent of the fair share     tag F90 */
+#define BERPS_LOAD_GRADED 3  /* a fixed count per priority                   tag G   */
+#define BERPS_LOAD_BREATHE 4 /* graded, the top three breathing, a greedy low priority  tag B */
 
-   Periods map the problem class onto the 33 ms cycle: cameras at 30 and 15 Hz,
-   actuator status at 10 Hz, telemetry at 2 Hz, a thermal sensor at 1 Hz. */
-#ifndef BERPS_MULTIRATE
-#define BERPS_MULTIRATE 0
+#ifndef BERPS_LOAD_MODE
+#define BERPS_LOAD_MODE BERPS_LOAD_RAMP
 #endif
+#ifndef BERPS_LOAD_PCT
+#define BERPS_LOAD_PCT 90 /* FIXED only */
+#endif
+#ifndef BERPS_TOPUP_N
+#define BERPS_TOPUP_N 0U /* FIXED only: the N highest priorities send one frame more */
+#endif
+#ifndef BERPS_STAGGER_S
+#define BERPS_STAGGER_S 0U /* priority N offers nothing for its first N * BERPS_STAGGER_S seconds */
+#endif
+#ifndef BERPS_FLEET_N
+#define BERPS_FLEET_N 7U /* nodes the fair share is divided by */
+#endif
+#ifndef BERPS_MULTIRATE
+#define BERPS_MULTIRATE 0 /* 1: each priority announces the period of the table below */
+#endif
+#ifndef BERPS_SEED_CONTRACT
+#define BERPS_SEED_CONTRACT 0 /* 1: the first contract asks for the profile's width at once */
+#endif
+#ifndef BERPS_RAMP_PERIOD_S
+#define BERPS_RAMP_PERIOD_S 7200ULL
+#endif
+
 #if BERPS_MULTIRATE
-/* Tail period override. The pri-6 entry doubles as BREATHE's greedy tail, and
-   e217 runs that tail at camera rate: -DBERPS_PERIOD_TAIL=1 turns the 30 s
-   thermal sensor into a greedy 30 Hz sender without touching the table. */
 #ifndef BERPS_PERIOD_TAIL
 #define BERPS_PERIOD_TAIL 30
 #endif
 static const uint16_t g_period_by_prio[11] = {1, 1, 2, 3, 3, 15, BERPS_PERIOD_TAIL, 3, 3, 15, 30};
 #endif
-#ifndef BERPS_LOAD_MODE
 
-#define BERPS_LOAD_MODE BERPS_LOAD_RAMP
-#endif
-
-#ifndef BERPS_LOAD_PCT
-#define BERPS_LOAD_PCT 90 /* FIXED mode only */
-#endif
-
-/* Fill the void. At FIXED-100 on the lattice the fleet leaves CYCLE_DUR -
-   N * FAIR_PKTS ticks idle per cycle (4.18 ticks = 514 us at eleven nodes,
-   t111). BERPS_TOPUP_N=k hands one packet above the fair share to the k
-   highest priorities, so k = 4 fills the cycle to 268 of 268.18 ticks
-   (t141-t144 step k = 1..4). Default 0 = the fair-share dataset. FIXED
-   mode only; the announced width follows the demand, so admission sees
-   25-tick contracts on the topped-up nodes and packs to the last tick. */
-#ifndef BERPS_TOPUP_N
-#define BERPS_TOPUP_N 0U
-#endif
-
-/* Staircase stagger: board pri N offers zero load for its first
-   N * BERPS_STAGGER_S seconds (corrected clock, from its own first synced
-   check), then its normal table value. 0 = off. Membership stays full the
-   whole run (floor contracts), so each arrival is a contract CLIMB, not a
-   membership join. Sweepable: BERPS_STAGGER_S=600 ./build.sh. */
-#ifndef BERPS_STAGGER_S
-#define BERPS_STAGGER_S 0U
-#endif
-
-#ifndef BERPS_FLEET_N
-#define BERPS_FLEET_N 7U /* nodes sharing the cycle (fair-share divisor); -DBERPS_FLEET_N=11 for the full fleet */
-#endif
-/* Per-packet slot cost, and the load tables calibrated against it. The two build
-   configurations are NOT interchangeable: at -O0 the send path costs 190 us of
-   CPU and binds; at -Os it costs 98 us and the wire's 123 us binds (e137,
-   93.9 Mbit/s in-slot = 98 % of the usable ceiling). Every table below is scaled
-   by 190/123 between them so each holds the same *fraction of cycle capacity*
-   rather than the same packet count -- otherwise GRADED would fall to 62 % fill
-   at -Os and BREATHE would stop overloading at all, which is the one thing it
-   exists to do.
-
-   GCC defines __OPTIMIZE_SIZE__ for -Os only, so Debug and Release each get
-   their own calibration from one source and a runner cannot silently build the
-   wrong one. Verified on arm-none-eabi-gcc 14.3: -O0 defines neither macro,
-   -Os defines __OPTIMIZE__ and __OPTIMIZE_SIZE__, -O2 only __OPTIMIZE__. */
+/* Cost of one frame the tables are calibrated against: the wire time at -Os, the slower
+   send path at -O0. Each build therefore has its own tables, at the same share of the cycle. */
 #ifdef __OPTIMIZE_SIZE__
-#define BERPS_PKT_WIRE_US 123U /* -Os: 1472 B payload in a 1538 B frame = 123 us \
-                                  on 100 Mbit. The wire binds, not the stack. */
+#define BERPS_PKT_WIRE_US 123U
 #else
-#define BERPS_PKT_WIRE_US 190U /* -O0: measured e33; the send path is slower than \
-                                  the wire and sets the floor itself. */
+#define BERPS_PKT_WIRE_US 190U
 #endif
-#define BERPS_DATA_US (BERPS_CYCLE_US - BERPS_FLEET_N * BERPS_GUARD_US)     /* airtime per cycle after the N guards */
-#define BERPS_FAIR_PKTS (BERPS_DATA_US / BERPS_FLEET_N / BERPS_PKT_WIRE_US) /* fair 1/N slice @ N=7: 34 pkts at -Os, 22 at -O0 */
-#if BERPS_TICK_CENTI_US > 0U
-/* The frame's true wire time in centi-us, build-independent: 1538 B at
-   100 Mbit = 123.04 us. BERPS_PKT_WIRE_US conflates loop and wire cost
-   historically; the grid pitch must clear the physical wire time. */
-#define BERPS_FRAME_WIRE_CENTI_US 12304U
-_Static_assert(BERPS_TICK_CENTI_US > BERPS_FRAME_WIRE_CENTI_US,
-               "grid pitch must exceed the frame's wire time");
-/* TIM2 CH3 lead: the sender wakes this many microseconds before the
-   scheduled slot, preps, then takes the window by polling -- no RTOS wait
-   sits between the hardware slot start and tick 0. */
-#define BERPS_GRID_PREP_LEAD_US BERPS_SENDER_LEAD_US /* knob: see berps_protocol.h */
-#endif
+#define BERPS_FAIR_PKTS (BERPS_CYCLE_US / BERPS_FLEET_N / BERPS_PKT_WIRE_US)
 
-/* tag carries the mode so a pre-flight query is unambiguous: Q / L / F90 / G / B */
+/* a full frame of 1538 bytes takes 123.04 us at 100 Mbit/s */
+_Static_assert(BERPS_TICK_CENTI_US > 12304U, "the tick must exceed the frame's wire time");
+
 #if BERPS_LOAD_MODE == BERPS_LOAD_QUIET
 #define BERPS_PAYLOAD_TAG "Q"
 #elif BERPS_LOAD_MODE == BERPS_LOAD_RAMP
@@ -848,154 +756,89 @@ _Static_assert(BERPS_TICK_CENTI_US > BERPS_FRAME_WIRE_CENTI_US,
 #define BERPS_PAYLOAD_TAG "B"
 #endif
 
-/* Per-priority packet counts (index 0..6); GRADED and BREATHE each define their
-   own table below, and unmapped (pri>6) falls to the last entry. A count above
-   BERPS_FAIR_PKTS (34) oversubscribes that node's slot on purpose: on the
-   shared-sink bench it drives the last-node-standing picture.
-
-   Both tables were rescaled by 190/123 when BERPS_PKT_WIRE_US was corrected, so
-   each holds the same *fraction of cycle capacity* as before rather than the
-   same packet count -- otherwise GRADED would have fallen to 62 % fill and
-   BREATHE would have stopped overloading at all, which is the one thing it
-   exists to do. Pre-rescale values, for reproducing the -O0 dataset:
-   GRADED {54,37,26,16,9,5,1}, BREATHE {52,40,33,4,2,1,45}, AMP 8. */
-
 #if BERPS_LOAD_MODE == BERPS_LOAD_GRADED
-/* Static mix: every node's count is steady, no breathing — the pure
-   priority-ladder dataset. ~95 % fill in both calibrations. */
 #ifdef __OPTIMIZE_SIZE__
 static const uint8_t g_pkts_by_prio[11] = {83, 57, 40, 25, 14, 8, 2, 4, 3, 2, 1};
 #else
 static const uint8_t g_pkts_by_prio[11] = {54, 37, 26, 16, 9, 5, 1, 3, 2, 1, 1};
 #endif
 #endif
+
 #if BERPS_LOAD_MODE == BERPS_LOAD_BREATHE
-/* Greedy-tail mix: pri 6 offers well above fair share at the lowest priority,
-   so it is the designated shed victim while pri 0..2 breathe. Calibrated for
-   the tick lattice at guard 0, where the cycle holds 268 ticks and a node's
-   fair share is 24 packets: the table sums to 268, the cameras swing it +/-36,
-   so the fleet breathes from 232 ticks (87 %) to 304 (113 %). At the peak the
-   cameras and pri 3..5 take 225 ticks and the tail's 67-tick ask does not fit,
-   so it and every lower priority are cut, decay to a smaller ask, refit and
-   ratchet back up; at the trough all eleven fit with room to spare.
-   PRE-LATTICE VALUES (fair share 20 packets, guard 500 -- what t110-t159 and
-   e244 measured): -Os {60,47,38,6,3,2,55,4,3,2,1}, -O0 {39,31,25,4,2,1,36,3,
-   2,1,1}. Those peaked at 257 of 268 ticks once the lattice raised capacity,
-   which is why every eleven-board breathe run after the lattice shows zero
-   denials while the pre-lattice e244 sheds. */
+/* The table fills the 268 ticks of the cycle; priorities 0..2 swing it by +-BERPS_BREATHE_AMP
+   frames each over a minute, so the fleet breathes from 87 % to 113 % and the lowest
+   priorities are shed at every peak. Priority 6 is the greedy one. */
 #ifdef __OPTIMIZE_SIZE__
 static const uint8_t g_pkts_by_prio[11] = {73, 57, 46, 7, 4, 2, 67, 5, 4, 2, 1};
-#else
-static const uint8_t g_pkts_by_prio[11] = {47, 38, 30, 5, 2, 1, 44, 4, 2, 1, 1};
-#endif
-/* Deterministic "camera bitrate" breathing on the top 3 priorities (pri 0..2):
-   a triangle of ±BERPS_BREATHE_AMP packets over BERPS_BREATHE_PERIOD_US, phased
-   on the shared corrected clock so every node computes the identical value.
-   Trough at the minute boundary, peak at mid-minute -- the fleet inhales through
-   the first half-minute and exhales through the second. At the peak, demand
-   lifts just over the cycle, so the lowest priority sheds for the in-breath and
-   recovers on the out-breath: graceful degradation on a repeatable schedule. */
-#define BERPS_BREATHE_PERIOD_US 60000000ULL /* 60 s: inhale 0..30 s, exhale 30..60 s */
-// #define BERPS_BREATHE_AMP       3           /* +/- packets on pri 0..2 at the extremes (5 at -Os) */
-#ifdef __OPTIMIZE_SIZE__
 #define BERPS_BREATHE_AMP 12
 #else
+static const uint8_t g_pkts_by_prio[11] = {47, 38, 30, 5, 2, 1, 44, 4, 2, 1, 1};
 #define BERPS_BREATHE_AMP 8
 #endif
+#define BERPS_BREATHE_PERIOD_US 60000000ULL
 
 /**
- * @brief Signed packet offset for the current point in the breathing cycle.
+ * @brief Frames to add at this point of the breathing minute.
  *
- * A symmetric triangle over BERPS_BREATHE_PERIOD_US derived from the shared
- * corrected clock: -AMP at the period boundary, rising to +AMP at the half
- * point (inhale), then falling back to -AMP (exhale). Identical on every node,
- * so the fleet breathes in lockstep with no per-board anchor.
+ * A triangle on the shared clock: -AMP at the minute boundary, +AMP at its middle.
  *
- * @return Packet delta in [-BERPS_BREATHE_AMP, +BERPS_BREATHE_AMP].
+ * @return delta in [-BERPS_BREATHE_AMP, +BERPS_BREATHE_AMP].
  */
 static int32_t berps_breathe_delta(void)
 {
   uint64_t phase = udp_sync_get_corrected_time_us() % BERPS_BREATHE_PERIOD_US;
   uint64_t half = BERPS_BREATHE_PERIOD_US / 2ULL;
-  if (phase < half) /* inhale: -AMP -> +AMP */
+  if (phase < half)
   {
     return (int32_t)((2 * BERPS_BREATHE_AMP * phase) / half) - BERPS_BREATHE_AMP;
   }
-  /* exhale: +AMP -> -AMP */
   return BERPS_BREATHE_AMP - (int32_t)((2 * BERPS_BREATHE_AMP * (phase - half)) / half);
 }
+#endif
 
-#endif
-#define RAMP_MIN_PKTS 1U /* one packet: a minimal sensor sample, either build */
+#define RAMP_MIN_PKTS 1U
 #ifdef __OPTIMIZE_SIZE__
-#define RAMP_MAX_PKTS 278U /* ~116 % of a cycle at peak: forces the cap + last-node \
-                              overstuff. 180 x 190/123, so the peak lands at the    \
-                              same fraction of capacity as the -O0 table. */
+#define RAMP_MAX_PKTS 278U /* 104 % of the 268 ticks of a cycle */
 #else
-#define RAMP_MAX_PKTS 180U /* ~116 % of a cycle at peak, at 190 us per packet */
-#endif
-/* Triangle period for RAMP, in seconds; sweepable (BERPS_RAMP_PERIOD_S=3600
-   ./build.sh) so the double-triangle repeatability run needs no source edit.
-   7200 = the lineage default: one full up-down per 2 h stage. */
-#ifndef BERPS_RAMP_PERIOD_S
-#define BERPS_RAMP_PERIOD_S 7200ULL
+#define RAMP_MAX_PKTS 180U
 #endif
 #define RAMP_PERIOD (BERPS_RAMP_PERIOD_S * 1000000ULL)
 
-#define BERPS_TEST_SINK_PORT 9001
-#define BERPS_TEST_CHUNK 1472 /* one full MTU frame: 1500 - 20 IP - 8 UDP, no fragmentation */
-#ifndef BERPS_SEED_CONTRACT
-#define BERPS_SEED_CONTRACT 0
-#endif
-
 #if BERPS_STAGGER_S > 0U
 /**
- * @brief Staircase gate: has this board's staggered start arrived?
+ * @brief Has this board's staggered start come?
  *
- * Latches its own first synced timestamp as t0, then holds the load at
- * zero until priority * BERPS_STAGGER_S seconds have passed. Boards
- * flash and sync together, so the steps land within seconds fleet-wide.
- *
- * @return true once this board's step has begun.
+ * Counts from the board's first call with a clock; priority N starts after
+ * N * BERPS_STAGGER_S s. On the raw timer: the shared clock may change its time line.
  */
 static bool berps_stagger_started(void)
 {
   static uint64_t t0 = 0;
-  if (!udp_sync_is_synced())
+  if (!udp_sync_has_clock())
   {
     return false;
   }
-  uint64_t now = udp_sync_get_corrected_time_us();
+  uint64_t now = udp_sync_get_raw_time_us();
   if (t0 == 0U)
   {
     t0 = now;
   }
-  return (now - t0) >= (uint64_t)berps_get_priority() *
-                           BERPS_STAGGER_S * 1000000ULL;
+  return (now - t0) >= (uint64_t)berps_get_priority() * BERPS_STAGGER_S * 1000000ULL;
 }
 #endif
 
 /**
- * @brief Packets to offer this slot, per the selected BERPS_LOAD_MODE.
+ * @brief Frames the application wants to send in a slot now, per BERPS_LOAD_MODE.
  *
- * QUIET  -> 0 (announce only).
- * RAMP   -> triangular RAMP_MIN_PKTS..RAMP_MAX_PKTS over RAMP_PERIOD, phased on
- *           the shared corrected clock so the fleet ramps in lockstep.
- * FIXED  -> BERPS_LOAD_PCT% of BERPS_FAIR_PKTS, the packets one node fits in its
- *           fair 1/N slice; the same count on every node.
- * GRADED -> g_pkts_by_prio[priority], static camera-dominant mix; no breathing.
- * BREATHE -> greedy-tail mix; pri 0..2 breathe +/-BERPS_BREATHE_AMP over a minute
- *           (berps_breathe_delta), so peak load sheds the tail and the out-breath
- *           recovers it.
-
- *
- * FIXED/GRADED return a steady packet count each cycle. A node whose count fits
- * its slot drains and idles (the estimate settles); a node whose count exceeds
- * its slot fills every window, so the estimate ratchets toward the cap.
- * @return Packet count to attempt this slot; >= 1 except in QUIET.
+ * @return frame count; 0 in QUIET, before a staggered start, and on a board that is not in
+ *         the node list (priority 255): such a board has nothing to send, it can serve time.
  */
 static uint32_t berps_nr_of_test_payload_packets(void)
 {
+  if (berps_get_priority() == 255U)
+  {
+    return 0U;
+  }
 #if BERPS_STAGGER_S > 0U
   if (!berps_stagger_started())
   {
@@ -1020,9 +863,10 @@ static uint32_t berps_nr_of_test_payload_packets(void)
   uint32_t pkts = (BERPS_FAIR_PKTS * BERPS_LOAD_PCT) / 100U;
   if ((uint32_t)berps_get_priority() < BERPS_TOPUP_N)
   {
-    pkts += 1U; /* the void, handed to the top BERPS_TOPUP_N priorities */
+    pkts += 1U;
   }
   return (pkts < 1U) ? 1U : pkts;
+
 #elif BERPS_LOAD_MODE == BERPS_LOAD_GRADED
   uint8_t pri = berps_get_priority();
   uint8_t pkts = (pri < 11U) ? g_pkts_by_prio[pri] : g_pkts_by_prio[10];
@@ -1031,59 +875,57 @@ static uint32_t berps_nr_of_test_payload_packets(void)
 #else /* BERPS_LOAD_BREATHE */
   uint8_t pri = berps_get_priority();
   int32_t pkts = (pri < 11U) ? g_pkts_by_prio[pri] : g_pkts_by_prio[10];
-  if (pri <= 2U) /* top 3 = cameras: variable bitrate via clock-phased breathing */
+  if (pri <= 2U)
   {
     pkts += berps_breathe_delta();
   }
   return (pkts < 1) ? 1U : (uint32_t)pkts;
 #endif
 }
-/* Sink socket and destination, opened once by berps_test_payload_init()
-   before the sender's loop. Until 2026-09-22 these were function-local
-   statics that the FIRST berps_test_payload_send() call set up lazily, i.e.
-   inside the first slot, after the window had opened and before the slot's
-   clock was read: with the bootstrap width of 2 ticks (247 us) the window
-   had closed by then, so every rebooted node lost its first slot (churn:
-   lmax 509-520 us on every rebooted node). */
+
+/* ------------------------------------------------------------------ the data frames */
+
+#define BERPS_TEST_SINK_PORT 9001
+#define BERPS_TEST_CHUNK 1472 /* one full frame: 1500 - 20 IP - 8 UDP */
+
+/* Layout of a data frame's payload (little endian):
+     0  u32  UID key of the sender          16  u64  cycle of the schedule digest
+     4  u32  sequence number                24  u32  schedule digest
+     8  u64  send time, corrected clock     28  ...  schedule blob, then zeros          */
+#define PAYLOAD_OFF_SEQ 4
+#define PAYLOAD_OFF_TX_TIME 8
+#define PAYLOAD_OFF_DIGEST_CYCLE 16
+#define PAYLOAD_OFF_DIGEST 24
+#define PAYLOAD_OFF_BLOB 28
+
 static int g_tx_sock = -1;
 static struct sockaddr_in g_tx_dst;
 
-/* Payload ring in DMA-coherent memory (.dma_nc, see the linker script).
-   lwIP's sendto zero-copies via netbuf_ref, so a buffer handed to it must
-   stay untouched until the frame has drained the TX ring -- the stack never
-   copies it, the DMA reads it in place.
-
-   Depth is ETH_TX_DESC_CNT + 1: up to 16 frames can sit in the descriptor
-   ring while a 17th buffer is being stamped, so at the moment slot i is
-   rewritten the frames still in flight occupy the other 16 slots by
-   construction. That makes reuse provably safe with no completion tracking.
-
-   This was a single buffer, which is only safe while the send loop is
-   slower than the wire. That held at -O0 (181 us/pkt against 123 us) and
-   stopped holding at -Os (98 us), where it surfaced as 18.4 % phantom sink
-   loss: one packet in four went out carrying its successor's sequence
-   number. */
+/* The stack sends a buffer without copying it, so a buffer must stay untouched until its
+   frame has left the descriptor ring. With one buffer more than the ring has descriptors,
+   the buffer being rewritten is never one still in flight. */
 #define BERPS_TX_RING_N (ETH_TX_DESC_CNT + 1U)
 static uint8_t g_tx_ring[BERPS_TX_RING_N][BERPS_TEST_CHUNK]
     __attribute__((section(".dma_nc"), aligned(32)));
 
+/* Frames a slot planned and did not send, by the exit that dropped them; and late starts. */
+static uint32_t g_shed_window = 0U;      /* the window closed */
+static uint32_t g_shed_border = 0U;      /* the next tick would cross the slot's end */
+static uint32_t g_shed_ring = 0U;        /* the stack refused the frame */
+static uint32_t g_unsent_ticks = 0U;     /* ticks of a slot that carried no frame although one was offered */
+static uint32_t g_late_slots = 0U;       /* slots whose first frame missed tick 0 */
+static uint32_t g_late_us_max = 0U;      /* the latest such start, microseconds past tick 0 */
+static uint32_t g_first_after_sync = 0U; /* slots that were the first after a sync result */
+static uint32_t g_late_after_sync = 0U;  /* ... and late */
+
 /**
- * @brief Make sure the sink's MAC is in the ARP table; ask for it if it is not.
+ * @brief Keep the sink's MAC address in the ARP table.
  *
- * ARP_QUEUEING is 0 (opt.h default, lwipopts.h leaves it), so while the
- * sink's address is being resolved lwIP queues ONE frame per entry and frees
- * the one queued before (etharp.c, etharp_query: "always queue one packet
- * per ARP request only"): seq 1 replaced seq 0, and seq 0 was lost after
- * its sendto() had succeeded -- churn: 16 of 22 reboots lost their first
- * data frame. Here the entry is resolved ahead of the frame: once after the
- * socket is up, and from the sender's loop whenever the slot wait returned
- * without a slot (every 1.2 s while the node has none), which also covers a
- * node regaining a slot after a long denial, since lwIP drops an entry
- * unused for ARP_MAXAGE (300 s). A stable entry costs a table lookup; only
- * a missing or pending one sends a request. The table belongs to the core,
- * hence the core lock (LWIP_TCPIP_CORE_LOCKING 1, the opt.h default). With
- * the link down nothing is sent: low_level_output would hold the core lock
- * for its 40 ms drain timeout.
+ * The stack queues only one frame per unresolved address, so the first data frames of a
+ * slot would be lost if the sink had to be resolved then. Asks when the entry is missing,
+ * and every 120 s anyway, since an unused entry expires.
+ *
+ * @return true if the sink's address is in the table.
  */
 static bool berps_sink_arp_refresh(void)
 {
@@ -1098,14 +940,10 @@ static bool berps_sink_arp_refresh(void)
   }
   ip4_addr_set_u32(&sink, g_tx_dst.sin_addr.s_addr);
   LOCK_TCPIP_CORE();
-  if (netif_is_link_up(&gnetif)) /* read under the lock: the link thread flips it there */
+  if (netif_is_link_up(&gnetif))
   {
     uint32_t now = osKernelSysTick();
     known = (etharp_find_addr(&gnetif, &sink, &mac, &ip) >= 0);
-    /* Missing: resolve it. Known: ask again every 120 s anyway. lwIP frees an
-       entry unused for 300 s, and only an ARP frame from the sink's host resets
-       its age; a node denied for longer than that would find no entry when it
-       regains its slot, and a request creates none until the reply comes. */
     if (!known || ((now - s_last_request) > 120000U))
     {
       (void)etharp_request(&gnetif, &sink);
@@ -1116,15 +954,7 @@ static bool berps_sink_arp_refresh(void)
   return known;
 }
 
-/**
- * @brief Open the sink socket and prepare the payload ring, once, before the first slot.
- *
- * Called from StartDefaultTask ahead of its loop, with the network up, so the
- * first slot finds the socket open and the ring stamped instead of paying for
- * both inside its window. Ends with an ARP refresh for the sink, so the first
- * frame does not have to resolve the sink's MAC either. A failed socket
- * leaves g_tx_sock at -1 and berps_test_payload_send() a no-op, as before.
- */
+/** @brief Open the sink socket and prepare the frame buffers, before the first slot. */
 static void berps_test_payload_init(void)
 {
   if (g_tx_sock >= 0)
@@ -1140,146 +970,108 @@ static void berps_test_payload_init(void)
   g_tx_dst.sin_family = AF_INET;
   g_tx_dst.sin_port = htons(BERPS_TEST_SINK_PORT);
   g_tx_dst.sin_addr.s_addr = inet_addr(BERPS_SERVER_IP);
-  /* .dma_nc is NOLOAD, so startup does not zero it: the padding would
-     otherwise be whatever survived the last reset, and it goes on the wire.
-     Zero once here, then stamp the constant UID key into every slot so the
-     per-packet path writes only the 12 bytes that actually change. */
+
+  /* the section is not zeroed at start-up; the UID key never changes */
   memset(g_tx_ring, 0, sizeof(g_tx_ring));
-  uint32_t k = berps_uid_key();
+  uint32_t key = berps_uid_key();
   for (uint32_t i = 0; i < BERPS_TX_RING_N; i++)
   {
-    memcpy(g_tx_ring[i], &k, 4);
+    memcpy(g_tx_ring[i], &key, 4);
   }
-  (void)berps_sink_arp_refresh(); /* usually too early: the link comes up later, the
-                                     sender's wait loop resolves the sink every 100 ms */
+  (void)berps_sink_arp_refresh();
 }
 
 /**
- * @brief Emit this data slot's synthetic load to the PC sink (UDP :9001).
+ * @brief Book how a slot started: on tick 0 or late, and whether it was the first after a sync.
  *
- * Sends up to berps_nr_of_test_payload_packets() datagrams of BERPS_TEST_CHUNK bytes
- * to BERPS_SERVER_IP:BERPS_TEST_SINK_PORT, stopping early when the slot window
- * runs out (shed load) or the TX ring backs up (sendto error: the port is the
- * bottleneck, so back off). Each datagram carries [uid_key u32 LE][seq u32 LE]
- * [pad] so berps_sink.py attributes throughput and detects loss per board. A
- * no-op when the count is 0, so one firmware serves both capture arms.
+ * @param first_tick   the tick the slot's first frame takes.
+ * @param slot_start   raw time of tick 0.
+ */
+static void berps_slot_start_book(uint32_t first_tick, uint32_t slot_start)
+{
+  static uint32_t s_sync_seen = 0U;
+  uint32_t sync_now = udp_sync_result_seq();
+  bool first_after_sync = (sync_now != s_sync_seen);
+  s_sync_seen = sync_now;
+  if (first_after_sync)
+  {
+    g_first_after_sync++;
+  }
+  if (first_tick > 0U)
+  {
+    uint32_t late_us = udp_sync_get_raw_time_lo32() - slot_start;
+    g_late_slots++;
+    if (first_after_sync)
+    {
+      g_late_after_sync++;
+    }
+    if (late_us > g_late_us_max)
+    {
+      g_late_us_max = late_us;
+    }
+  }
+}
+
+/**
+ * @brief Send the open slot: one frame per tick until the offered frames or the slot run out.
  *
- * @return Number of datagrams actually sent this slot.
+ * Frame k leaves at slot start + k ticks. The sender sleeps until each tick (TIM2 CH3); a
+ * tick that has passed is sent at once, so lateness never adds up. The slot ends early when
+ * the window closes, when the next tick would cross the slot's end, or when the stack
+ * refuses a frame; what was not sent is counted by its exit.
+ *
+ * @return frames sent.
  */
 static int berps_test_payload_send(void)
 {
   static uint32_t seq = 0;
   static uint32_t ring_i = 0;
+  static uint8_t blob[BERPS_SCHED_BLOB_MAX];
 
   if (g_tx_sock < 0)
   {
-    return 0; /* berps_test_payload_init() could not open the socket */
+    return 0;
   }
   int remaining = (int)berps_nr_of_test_payload_packets();
   int sent = 0;
-  uint64_t sd_cycle;
-  uint32_t sd_hash;
-  static uint8_t sd_blob[BERPS_SCHED_BLOB_MAX]; /* sender task is sole caller */
-  uint16_t sd_blob_len;
-  berps_get_schedule_digest(&sd_cycle, &sd_hash, sd_blob, &sd_blob_len);
-#if BERPS_TICK_CENTI_US > 0U
-  /* Tick pacing, absolute, centi-us pitch via Bresenham edges: packet k
-     leaves at grid origin + (k * pitch + 50) / 100. A late wake-up skips
-     the missed ticks instead of shifting the train, so the final frame
-     always finishes inside the slot. The spin runs on the raw TIM2
-     microsecond clock and waits at most one tick per packet. */
-  uint32_t grid0 = berps_slot_start_lo32();
-  uint32_t gwidth_centi =
-      BERPS_DUR_TO_CENTI_US(berps_slot_open_width_dur()); /* the width this window was opened with */
-  uint32_t tick_k = ((udp_sync_get_raw_time_lo32() - grid0) * 100U) /
-                    BERPS_TICK_CENTI_US; /* floor: arriving a few microseconds
-                    into tick 0 claims it slightly late instead of shedding it */
-  /* Ticks this slot was granted that a frame was offered for: the width is a
-     whole number of ticks (BERPS_DUR_TO_CENTI_US of a tick count), capped at
-     the offered count so a node that drains and idles is not short. Against
-     `sent` at the exit this is the slot's shortfall, whatever caused it. */
-  uint32_t avail = gwidth_centi / BERPS_TICK_CENTI_US;
-  if (avail > (uint32_t)remaining)
+  uint64_t digest_cycle;
+  uint32_t digest;
+  uint16_t blob_len;
+  berps_get_schedule_digest(&digest_cycle, &digest, blob, &blob_len);
+
+  uint32_t slot_start = berps_slot_start_lo32();
+  uint32_t width_centi_us = BERPS_TICKS_TO_CENTI_US(berps_slot_open_width_ticks());
+  uint32_t tick = ((udp_sync_get_raw_time_lo32() - slot_start) * 100U) / BERPS_TICK_CENTI_US;
+  uint32_t offered_ticks = width_centi_us / BERPS_TICK_CENTI_US;
+  if (offered_ticks > (uint32_t)remaining)
   {
-    avail = (uint32_t)remaining;
+    offered_ticks = (uint32_t)remaining;
   }
-  {
-    static uint32_t s_sync_seen = 0U;
-    uint32_t sync_now = udp_sync_result_seq();
-    bool first_after_sync = (sync_now != s_sync_seen);
-    s_sync_seen = sync_now;
-    if (first_after_sync)
-    {
-      g_first_after_sync++;
-    }
-    if (tick_k > 0U)
-    {
-      uint32_t late_us = udp_sync_get_raw_time_lo32() - grid0;
-      g_late_slots++;
-      if (first_after_sync)
-      {
-        g_late_after_sync++;
-      }
-      if (late_us > g_late_us_max)
-      {
-        g_late_us_max = late_us;
-      }
-    }
-  }
-#if !BERPS_SEND_TIMER_PACED
-  /* Tick 0 decided: step down to AboveNormal for the rest of the slot. Still
-     above the Normal tasks, whose time slices pushed late-slot frames past the
-     deadline (t425: 132 per 20 min, window closed); level with the BERPS task,
-     so it keeps its tick -- t426 held High through the slot and lost whole
-     slots. The loop top restores Normal. */
-  osThreadSetPriority(osThreadGetId(), osPriorityAboveNormal);
-#endif /* timer-paced: the sender sleeps between frames and stays at High */
-#endif
+  berps_slot_start_book(tick, slot_start);
+
   while (remaining > 0)
   {
-    uint32_t left_us = 0;
-    if (!berps_can_send(&left_us))
+    if (!berps_can_send(NULL))
     {
       g_shed_window += (uint32_t)remaining;
-      break; /* window exhausted: the rest is this cycle's shed load */
+      break;
     }
-#if BERPS_TICK_CENTI_US > 0U
-    if (((tick_k + 1U) * BERPS_TICK_CENTI_US) > gwidth_centi)
+    if (((tick + 1U) * BERPS_TICK_CENTI_US) > width_centi_us)
     {
       g_shed_border += (uint32_t)remaining;
-      break; /* the next tick's frame would cross the border: shed, and priced */
+      break;
     }
-    {
-      uint32_t target = grid0 + (tick_k * BERPS_TICK_CENTI_US + 50U) / 100U;
-#if BERPS_SEND_TIMER_PACED
-      /* Sleep until the tick: TIM2 CH3 wakes us. A tick already reached (tick 0,
-         or a frame that ran long) returns at once. */
-      berps_sender_tick_wait(target);
-#else
-      while ((int32_t)(target - udp_sync_get_raw_time_lo32()) > 0)
-      {
-      }
-#endif
-    }
-    tick_k++;
-#endif
+    berps_sender_tick_wait(slot_start + (tick * BERPS_TICK_CENTI_US + 50U) / 100U);
+    tick++;
+
     uint8_t *buf = g_tx_ring[ring_i];
-    memcpy(buf + 4, &seq, 4);
-    memcpy(buf + 16, &sd_cycle, 8); /* schedule digest: cycle ... */
-    memcpy(buf + 24, &sd_hash, 4);  /* ... and hash, constant across the slot */
-    memcpy(buf + 28, sd_blob, sd_blob_len); /* the schedule itself: count, then
-                                               uid_key/offset/est per candidate
-                                               -- diffable at the sink */
-    /* Corrected-time send stamp: the fleet is disciplined to the same server
-       the sink runs on, so the receiver can subtract this from its own clock
-       and read one-way latency directly. Written per packet, immediately
-       before the handoff, so it measures the stack and the wire, not the
-       slot's start. */
-    uint64_t tx_us = udp_sync_get_corrected_time_us();
-    memcpy(buf + 8, &tx_us, 8);
+    memcpy(buf + PAYLOAD_OFF_SEQ, &seq, 4);
+    memcpy(buf + PAYLOAD_OFF_DIGEST_CYCLE, &digest_cycle, 8);
+    memcpy(buf + PAYLOAD_OFF_DIGEST, &digest, 4);
+    memcpy(buf + PAYLOAD_OFF_BLOB, blob, blob_len);
+    uint64_t tx_us = udp_sync_get_corrected_time_us(); /* last, right before the hand-over */
+    memcpy(buf + PAYLOAD_OFF_TX_TIME, &tx_us, 8);
 #if BERPS_DWT_PROBE
-    /* Gate open only across our own send, so the driver leg cannot pick up a
-       sync exchange or an ARP that another thread pushes out meanwhile. */
     uint32_t t_send = BERPS_DWT_NOW();
     g_dwt_gate = 1U;
 #endif
@@ -1289,8 +1081,6 @@ static int berps_test_payload_send(void)
     g_dwt_gate = 0U;
     if (rc >= 0)
     {
-      /* Failed sends are excluded: a rejected call never reached the driver,
-         so counting it would credit the stack leg with work never done. */
       g_dwt_tot_cy += (uint64_t)(BERPS_DWT_NOW() - t_send);
       g_dwt_pkts++;
     }
@@ -1298,124 +1088,105 @@ static int berps_test_payload_send(void)
     if (rc < 0)
     {
       g_shed_ring += (uint32_t)remaining;
-      break; /* TX ring full: back off, the 100 Mbit port is the bottleneck */
+      break;
     }
-    /* Both advance only on success. A locally refused send never reached the
-       wire, so burning its sequence number would show at the sink as loss that
-       never happened -- which is what made the 18.4 % figure so hard to read.
-       Sink loss is now a pure wire-loss measure. */
+    /* a refused frame keeps its sequence number: a gap at the sink is a frame lost on the wire */
     seq++;
     ring_i = (ring_i + 1U) % BERPS_TX_RING_N;
     sent++;
     remaining--;
   }
-#if BERPS_TICK_CENTI_US > 0U
-  if (avail > (uint32_t)sent)
+  if (offered_ticks > (uint32_t)sent)
   {
-    g_unsent_ticks += avail - (uint32_t)sent; /* uns= on the :9000 line */
+    g_unsent_ticks += offered_ticks - (uint32_t)sent;
   }
-#endif
   return sent;
 }
 
-#endif
+/* ------------------------------------------------------------------ the :9000 log task */
 
-/* How close the own slot may come before a :9000 line is held back: the
-   longest line (pass, 263 us of CPU, t475 footprints) plus its wake-up
-   (~14 us), plus a cycle job that preempts it (up to 131 us, the fleet's
-   pas_max), plus a peer announce read (54 us) and a clock step applied by
-   that job (up to 90 us, t457): 552 us at worst, rounded up. With
-   BERPS_SYNC_APPLY_AT_PASS=1 a step lands only inside the cycle pass, never
-   between the arming of the slot-start compare and the slot, so that sum is
-   the whole exposure: a line checked just before the pass, for a slot in the
-   first ~600 us of the next cycle (.101 at +18 us in t475). Even then the
-   cost is a wait of a few tens of us on tick 0 for the core lock, not a lost
-   tick. Review of 22 Sep: raised from 500 to 600. */
+/* a log line is held back when the node's own slot opens within this many microseconds */
 static const uint32_t k_log_slot_lead_us = 600U;
+/* least spacing of two log sets: the sync ladder's top interval */
+static const uint32_t k_log_set_period_ms = 8000U;
 
 /**
- * @brief Before each :9000 line: start it on a fresh kernel tick, and not inside the own slot.
+ * @brief Before each log line: start it on a fresh kernel tick, and not inside the own slot.
  *
- * One line per tick. The five lines went out back to back, 978 us of CPU in
- * one piece (status 147, wake 243, pass 263, user 134, rxs 191 us; t475
- * footprints), 22 us under the 1 ms edge of gap_h: whatever else ran inside
- * it pushed it over (t475: 942 of 8,600 intervals at 1-2 ms; a peer announce
- * read after it, +54 us, in two thirds of them, the cycle job, +114 us, in
- * one in eight). Blocked for a tick between lines, the idle-level user task
- * runs in between, and its longest lock-out from this task is one line (the
- * pass line) instead of the set. The lines keep their order and content;
- * they leave 1 ms apart instead of within 1 ms.
+ * One line per tick, so the user task runs between lines. A line whose frame would fall into
+ * the node's own slot waits until the slot is over; a node whose slot leaves no room for
+ * that prints at once.
  *
- * Off the own slot. A line inside it gets only what the sender leaves of each
- * tick (it takes about 63 us of every 123 us), so it lasts about twice its
- * CPU time, and its frame sits between the slot's data frames and pushes the
- * later ones back by 20-28 us. t475: the 37 lock-outs of 1.3-2.2 ms were all
- * the burst inside the own slot (1,727 us span for 831 us of log work;
- * longest 2,195 us), reached by syncs that were not held behind the slot.
- * The slot is found the way the sync hold finds it
- * (berps_sync_wait_past_own_slot): cycle start on the corrected grid plus
- * this node's offset, as wide as the contract in effect. Until the cycle
- * pass, berps_get_slot_start_us() still names the current cycle's offset: a
- * slot that moves to a different offset within ~600 us after the next
- * boundary (a membership change, a multirate node due next cycle) is not seen
- * by a check made before that pass. The sync hold has the same blind spot; it
- * costs at most one line inside such a slot, and is accepted. If it is open or
- * opens within k_log_slot_lead_us, the line sleeps past its end. Every cycle
- * is taken to carry a slot; on a node that is not due the line waits at most
- * one slot for nothing. One wait per line, so a line is never held longer
- * than the lead, the slot and two kernel ticks. A node without a slot yet,
- * or one whose slot leaves less than two kernel ticks plus the lead of the
- * cycle free (the ramps' full-cycle node: 22 us), prints at once: there is
- * no free stretch to move the line to.
- *
- * @param first true for the set's first line, which the 20 ms poll has just woken on a tick.
+ * @param first true for the first line of a set.
  */
 static void berps_log_line_start(bool first)
 {
   if (!first)
   {
-    osDelay(1); /* the rest of this tick goes to the user task */
+    osDelay(1);
   }
-  uint32_t width = BERPS_DUR_TO_US(berps_epoch_plane_get_duration_in_effect());
+  uint32_t width = BERPS_TICKS_TO_US(berps_epoch_plane_get_duration_in_effect());
   if ((width == 0U) || ((width + 2000U + k_log_slot_lead_us) > BERPS_CYCLE_US))
   {
     return;
   }
   uint64_t now = udp_sync_get_corrected_time_us();
-  uint64_t start =
-      (now / (uint64_t)BERPS_CYCLE_US) * (uint64_t)BERPS_CYCLE_US +
-      (uint64_t)berps_get_slot_start_us();
+  uint64_t start = (now / (uint64_t)BERPS_CYCLE_US) * (uint64_t)BERPS_CYCLE_US +
+                   (uint64_t)berps_own_slot_offset_us();
   uint64_t release = start + (uint64_t)width;
 
   if (release <= now)
   {
-    /* this cycle's slot is already behind us: look at the next one */
     start += BERPS_CYCLE_US;
     release += BERPS_CYCLE_US;
   }
   if (start > now + (uint64_t)k_log_slot_lead_us)
   {
-    return; /* the line is out before the slot opens */
+    return;
   }
-  /* +2 ticks: one for the floor, one for the part of the current tick that
-     has gone already, so the wake lies past the release (by at most 2 ms) */
   osDelay((uint32_t)((release - now) / 1000U) + 2U);
 }
 
 /**
- * @brief The :9000 printer: the status line and the probe lines, one set per published sync result.
+ * @brief The log task: one set of lines on the :9000 stream per published sync result.
  *
- * Its own task since 2026-09-22. The sender printed these lines itself, at
- * Normal, between its slots: five berps_log() calls, each a UDP send through
- * the stack, and on a node whose slot fills the cycle there are 22 us between
- * its last tick and the next slot start. The burst ran into that gap: on the
- * ramps .101 started 49 and 51 slots late per two hours, 5-8 ticks each, one
- * per published sync result, every 9.2 s. Here the lines run at Normal while
- * the sender sits at High in its slot wait, so a slot start preempts them.
- * Polls the sync result sequence every 20 ms, then prints one line per kernel
- * tick, none of them inside the own slot (berps_log_line_start). Everything
- * it prints is a single 32-bit word written by one task and read whole here,
- * or an accessor; gmax is the one value it clears (see berps_user_task).
+ * The status line, then the probe lines of the build (wake, pass, user, rxs, dwt). Every
+ * counter is cumulative, so a lost line costs nothing. After a change of
+ * time server the nodes sync more often for a while; the log keeps to one set per
+ * k_log_set_period_ms, so it takes no more of the sink's port than in steady state.
+ * Fields of the status line:
+ *
+ *   ip k cnt      address, UID key, lines since boot
+ *   sync hookmiss answered bursts; replies the receive hook did not stamp
+ *   off           clock offset, us
+ *   rtt margin rtt5 doff   last burst: best round trip, spread, best of the first five,
+ *                 offset difference to the first five
+ *   sdur          duration of the last complete burst, us
+ *   dslot         slot width in effect, ticks
+ *   n             exchanges answered / attempted
+ *   esl           slots opened that carried no frame
+ *   stale fut     announces rejected for an old / a future epoch
+ *   qdrop         announces the arrival queue refused
+ *   b             build tag and load tag
+ *   shw shb shr   frames not sent: window closed / slot end / stack refused
+ *   late lmax     slots that missed tick 0, the latest in us
+ *   fsy lsy       slots first after a sync result, and of those late
+ *   sovl          slots sent while a sync burst was in flight
+ *   uns           ticks of granted slots that carried no frame although one was offered
+ *   skp           windows that had closed again before the sender came round
+ *   zw            cycles in which the node was listed with width zero
+ *   tsrc          clock source: 0 none yet, 1 the given time server, 2 a member's time
+ *                 server, 3 the node's own timer, 4 a server clock that was given up
+ *   tsrv          time-server status the node declares (0 = it does not serve)
+ *   tsip          last octet of the server the node asks, 0 = nobody
+ *   tsn tsm       requests the node's time server has answered / left unanswered for
+ *                 want of an arrival stamp
+ *   tsh           sync bursts held behind the data slot of the member that was asked
+ *   tchg          the node's part in a change of the fleet's time: 0 none, 1 it leads (2 with
+ *                 its flag up), 3 it follows (4 with its flag up), 5 it has noticed a step of
+ *                 the given server's time
+ *   tcn           steps of such a change the node has added to its clock
+ *   lts nowin lign  reserved keys of the line format, always 0
  *
  * @param argument unused.
  */
@@ -1424,191 +1195,253 @@ static void berps_log_task(void const *argument)
   (void)argument;
   uint32_t key = berps_uid_key();
   uint32_t last_sync_seq = 0;
+  uint32_t last_set_tick = 0;
   uint32_t log_cnt = 0;
-  static char b[384]; /* the :9000 status line is 240 chars and grows with its counters */
+  static char b[448];
 
   for (;;)
   {
     osDelay(20);
     uint32_t seq = udp_sync_result_seq();
-    if (seq != last_sync_seq)
+    if (seq == last_sync_seq)
     {
-      last_sync_seq = seq;
-      berps_log_line_start(true);
-      char ipbuf[16];
-      ip4addr_ntoa_r(netif_ip4_addr(&gnetif), ipbuf, sizeof(ipbuf));
-      /* :9000 status line, one per published sync result. Fields:
-      ip/k     board address / FNV-1a UID key
-      cnt      status lines since boot
-      sync  successful bursts since boot
-      hookmiss replies the ISR hook failed to stamp (fallback t4)
-      off      raw->corrected clock offset us (absolute, large is normal)
-      rtt      best RTT of the burst
-      margin  worst-best RTT within it
-      rtt5     best RTT of first 5
-      doff    offset(min8)-offset(min5)
-      sdur     last clean burst duration us (capped at CYCLE/2)
-      dslot    announced data-slot width us (max history + buffer)
-      n        exchanges got/attempted
-      esl      slots with an open window but nothing sent
-      lts      slots lost to an overlapping sync exchange
-      stale    announces rejected: sender epoch behind the arrival epoch
-      fut      announces rejected: sender epoch ahead of the arrival epoch
-      qdrop    announces the arrival FIFO refused (full/oversize); 0 expected
-      b       build tag
-      shw/shb/shr frames planned but not sent: window closed / tick border /
-               TX ring full (after b=, so existing parsers ignore them)
-      late     slots whose first frame could not take tick 0
-      fsy/lsy  slots first after a new sync result / of those, late
-      lmax     worst start past the grid origin in us, late slots only
-      nowin    lead wakes whose window never opened (a whole slot not tried)
-      lign     lead wakes ignored as not current (a whole slot not prepared)
-      sovl     slots sent although a sync burst was in flight (BERPS_SYNC_TAKES_SLOT 0)
-      uns      ticks of a granted slot that carried no frame although one was offered
-      skp      slots whose window had closed again before the sender arrived
-      zw       builds that listed this node with a contract of width zero: nothing
-               to send, no slot armed (the counterpart of esl) */
+      continue;
+    }
+    last_sync_seq = seq;
+    if ((log_cnt > 0U) && ((osKernelSysTick() - last_set_tick) < k_log_set_period_ms))
+    {
+      continue;
+    }
+    last_set_tick = osKernelSysTick();
 
-      int n = snprintf(b, sizeof(b),
-                       "ip=%s k=%08lX cnt=%lu sync=%lu hookmiss=%lu off=%ld rtt=%ld margin=%ld rtt5=%ld doff=%ld sdur=%lu dslot=%lu n=%d/%d esl=%lu lts=%lu stale=%lu fut=%lu qdrop=%lu b=%s%s shw=%lu shb=%lu shr=%lu late=%lu fsy=%lu lsy=%lu lmax=%lu nowin=%lu lign=%lu sovl=%lu uns=%lu skp=%lu zw=%lu \r\n",
-                       ipbuf,
-                       (unsigned long)key,
-                       (unsigned long)(++log_cnt),
-                       (unsigned long)udp_sync_get_sync_count(),
-                       (unsigned long)udp_sync_hook_miss_count(),
-                       (long)udp_sync_get_published_offset_us(),
-                       (long)udp_sync_last_rtt_us(),
-                       (long)udp_sync_last_rtt_margin_us(),
-                       (long)udp_sync_last_rtt5_us(),
-                       (long)udp_sync_last_doff_us(),
-                       (unsigned long)udp_sync_get_estimated_clock_sync_duration_us(),
-                       (unsigned long)berps_epoch_plane_get_duration_in_effect(),
-                       udp_sync_last_n(),
-                       SYNC_ROUNDTRIPS,
-                       (unsigned long)berps_slots_empty(),
-                       (unsigned long)berps_slots_lost_to_sync(),
-                       (unsigned long)berps_membership_stale_count(),
-                       (unsigned long)berps_membership_future_count(),
-                       (unsigned long)berps_announce_fifo_drop_count(),
-                       BERPS_BUILD_TAG,
-                       BERPS_PAYLOAD_TAG,
-                       (unsigned long)g_shed_window,
-                       (unsigned long)g_shed_border,
-                       (unsigned long)g_shed_ring,
-                       (unsigned long)g_late_slots,
-                       (unsigned long)g_first_after_sync,
-                       (unsigned long)g_late_after_sync,
-                       (unsigned long)g_late_us_max,
-                       (unsigned long)g_no_window,
-                       (unsigned long)berps_lead_ignored_count(),
-                       (unsigned long)berps_slots_over_sync(),
-                       (unsigned long)g_unsent_ticks,
-                       (unsigned long)berps_slots_missed_closed(),
-                       (unsigned long)berps_get_zero_width_count());
-      if (n >= (int)sizeof(b))
-      {
-        n = (int)sizeof(b) - 1; /* snprintf reports the untruncated length */
-      }
-#if UDP_LOG
-      berps_log(b, n);
+    berps_log_line_start(true);
+    char ipbuf[16];
+    ip4addr_ntoa_r(netif_ip4_addr(&gnetif), ipbuf, sizeof(ipbuf));
+    int n = snprintf(b, sizeof(b),
+                     "ip=%s k=%08lX cnt=%lu sync=%lu hookmiss=%lu off=%ld rtt=%ld margin=%ld rtt5=%ld doff=%ld sdur=%lu dslot=%lu n=%d/%d esl=%lu lts=%lu stale=%lu fut=%lu qdrop=%lu b=%s%s shw=%lu shb=%lu shr=%lu late=%lu fsy=%lu lsy=%lu lmax=%lu nowin=%lu lign=%lu sovl=%lu uns=%lu skp=%lu zw=%lu tsrc=%u tsrv=%u tsip=%u tsn=%lu tsm=%lu tsh=%lu tchg=%u tcn=%lu \r\n",
+                     ipbuf,
+                     (unsigned long)key,
+                     (unsigned long)(++log_cnt),
+                     (unsigned long)udp_sync_get_sync_count(),
+                     (unsigned long)udp_sync_hook_miss_count(),
+                     (long)udp_sync_get_published_offset_us(),
+                     (long)udp_sync_last_rtt_us(),
+                     (long)udp_sync_last_rtt_margin_us(),
+                     (long)udp_sync_last_rtt5_us(),
+                     (long)udp_sync_last_doff_us(),
+                     (unsigned long)udp_sync_last_burst_duration_us(),
+                     (unsigned long)berps_epoch_plane_get_duration_in_effect(),
+                     udp_sync_last_n(),
+                     SYNC_ROUNDTRIPS,
+                     (unsigned long)berps_slots_empty(),
+                     0UL,
+                     (unsigned long)berps_membership_stale_count(),
+                     (unsigned long)berps_membership_future_count(),
+                     (unsigned long)berps_announce_fifo_drop_count(),
+                     BERPS_BUILD_TAG,
+                     BERPS_PAYLOAD_TAG,
+                     (unsigned long)g_shed_window,
+                     (unsigned long)g_shed_border,
+                     (unsigned long)g_shed_ring,
+                     (unsigned long)g_late_slots,
+                     (unsigned long)g_first_after_sync,
+                     (unsigned long)g_late_after_sync,
+                     (unsigned long)g_late_us_max,
+                     0UL,
+                     0UL,
+                     (unsigned long)berps_slots_over_sync(),
+                     (unsigned long)g_unsent_ticks,
+                     (unsigned long)berps_slots_missed_closed(),
+                     (unsigned long)berps_get_zero_width_count(),
+                     (unsigned)udp_sync_clock_source(),
+                     (unsigned)udp_sync_time_server_status(),
+                     (unsigned)udp_sync_server_host(),
+                     (unsigned long)udp_sync_requests_served(),
+                     (unsigned long)udp_sync_request_stamp_miss_count(),
+                     (unsigned long)berps_epoch_plane_get_held_for_server(),
+                     (unsigned)udp_sync_change_state(),
+                     (unsigned long)udp_sync_changes_done());
+    if (n >= (int)sizeof(b))
+    {
+      n = (int)sizeof(b) - 1;
+    }
+    berps_log(b, n);
+
 #if BERPS_WAKE_PROBE
-      {
-        static char wb[520]; /* the pass line is the longer of the two */
-        static char pb[520]; /* the pass line's own: berps_log sends without copying
-                                (lwip_sendto -> netbuf_ref), so the wake frame can still
-                                sit in the TX ring while the next line is formatted. On a
-                                node whose slot fills the cycle it does: t477 sent five
-                                wake lines with their first 19 bytes overwritten by the
-                                pass line ("wake mode=1 isr_n=1" -> "pass lead=500 jovr="). */
-        berps_log_line_start(false);
-        int wn = snprintf(wb, sizeof(wb), "ip=%s k=%08lX wake mode=%d", ipbuf,
-                          (unsigned long)key, (int)BERPS_WAKE_PROBE);
-        wn += berps_wake_probe_format(wb + wn, (int)sizeof(wb) - wn);
-        wn += snprintf(wb + wn, sizeof(wb) - (size_t)wn, " b=%s%s\r\n", BERPS_BUILD_TAG, BERPS_PAYLOAD_TAG);
-        berps_log(wb, wn);
-        /* the cycle task's pass: how long it takes, for the lead of restructure step 6 */
-        berps_log_line_start(false);
-        wn = snprintf(pb, sizeof(pb), "ip=%s k=%08lX pass", ipbuf, (unsigned long)key);
-        wn += berps_pass_probe_format(pb + wn, (int)sizeof(pb) - wn);
-        wn += snprintf(pb + wn, sizeof(pb) - (size_t)wn, " b=%s%s\r\n", BERPS_BUILD_TAG, BERPS_PAYLOAD_TAG);
-        berps_log(pb, wn);
-      }
+    {
+      /* one buffer per line: the previous line may still be in the transmit ring */
+      static char wb[520];
+      static char pb[520];
+      berps_log_line_start(false);
+      int wn = snprintf(wb, sizeof(wb), "ip=%s k=%08lX wake mode=%d", ipbuf,
+                        (unsigned long)key, (int)BERPS_WAKE_PROBE);
+      wn += berps_wake_probe_format(wb + wn, (int)sizeof(wb) - wn);
+      wn += snprintf(wb + wn, sizeof(wb) - (size_t)wn, " b=%s%s\r\n", BERPS_BUILD_TAG, BERPS_PAYLOAD_TAG);
+      berps_log(wb, wn);
+
+      berps_log_line_start(false);
+      wn = snprintf(pb, sizeof(pb), "ip=%s k=%08lX pass", ipbuf, (unsigned long)key);
+      wn += berps_pass_probe_format(pb + wn, (int)sizeof(pb) - wn);
+      wn += snprintf(pb + wn, sizeof(pb) - (size_t)wn, " b=%s%s\r\n", BERPS_BUILD_TAG, BERPS_PAYLOAD_TAG);
+      berps_log(pb, wn);
+    }
 #endif
 #if BERPS_USER_TASK
-      /* What the stand-in for user code got: cumulative, like the DWT line
-         below, so a lost log packet costs nothing. heap/hmin: FreeRTOS heap
-         free now / at its lowest, because this build adds a task to it. */
+    {
+      /* run/gap: what the user task got and was locked out for; heap: free now / at its
+         lowest; irq: the NVIC levels of TIM2 / ETH / USART2 */
+      static char ub[300];
+      berps_log_line_start(false);
+      uint32_t gmax = g_user_gap_max_us;
+      g_user_gap_max_us = 0U;
+      int un = snprintf(ub, sizeof(ub),
+                        "ip=%s k=%08lX user run_us=%lu gap_us=%lu gaps=%lu gmax=%lu heap=%lu hmin=%lu irq=%lu/%lu/%lu gap_h=",
+                        ipbuf,
+                        (unsigned long)key,
+                        (unsigned long)g_user_run_us,
+                        (unsigned long)g_user_gap_us,
+                        (unsigned long)g_user_gaps,
+                        (unsigned long)gmax,
+                        (unsigned long)xPortGetFreeHeapSize(),
+                        (unsigned long)xPortGetMinimumEverFreeHeapSize(),
+                        (unsigned long)NVIC_GetPriority(TIM2_IRQn),
+                        (unsigned long)NVIC_GetPriority(ETH_IRQn),
+                        (unsigned long)NVIC_GetPriority(USART2_IRQn));
+      for (uint32_t i = 0U; i < BERPS_USER_GAP_BINS; i++)
       {
-        static char ub[300];
-        berps_log_line_start(false); /* before the read: gmax then holds the lines above */
-        uint32_t gmax = g_user_gap_max_us;
-        g_user_gap_max_us = 0U;
-        int un = snprintf(ub, sizeof(ub),
-                          "ip=%s k=%08lX user run_us=%lu gap_us=%lu gaps=%lu gmax=%lu heap=%lu hmin=%lu irq=%lu/%lu/%lu gap_h=",
-                          ipbuf,
-                          (unsigned long)key,
-                          (unsigned long)g_user_run_us,
-                          (unsigned long)g_user_gap_us,
-                          (unsigned long)g_user_gaps,
-                          (unsigned long)gmax,
-                          (unsigned long)xPortGetFreeHeapSize(),
-                          (unsigned long)xPortGetMinimumEverFreeHeapSize(),
-                          /* irq: NVIC levels of TIM2/ETH/USART2 as the core has them,
-                             read back so the recording proves BERPS_IRQ_PRIO_IO */
-                          (unsigned long)NVIC_GetPriority(TIM2_IRQn),
-                          (unsigned long)NVIC_GetPriority(ETH_IRQn),
-                          (unsigned long)NVIC_GetPriority(USART2_IRQn));
-        for (uint32_t i = 0U; i < BERPS_USER_GAP_BINS; i++)
-        {
-          un += snprintf(ub + un, sizeof(ub) - (size_t)un, "%s%lu", (i == 0U) ? "" : "/",
-                         (unsigned long)g_user_gap_bin[i]);
-        }
-        un += snprintf(ub + un, sizeof(ub) - (size_t)un, " b=%s%s\r\n", BERPS_BUILD_TAG, BERPS_PAYLOAD_TAG);
-        berps_log(ub, un);
+        un += snprintf(ub + un, sizeof(ub) - (size_t)un, "%s%lu", (i == 0U) ? "" : "/",
+                       (unsigned long)g_user_gap_bin[i]);
       }
-#endif
-#if BERPS_RX_ISR_STAMP
-      /* Arrival stamps taken in the ETH interrupt: how many frames carried one,
-         and how old it was when the EthIf thread read the frame. Cumulative. */
-      {
-        static char rb[420];
-        berps_log_line_start(false);
-        int rn = snprintf(rb, sizeof(rb), "ip=%s k=%08lX rxs", ipbuf, (unsigned long)key);
-        rn += udp_sync_rx_stamp_format(rb + rn, (int)sizeof(rb) - rn);
-        rn += snprintf(rb + rn, sizeof(rb) - (size_t)rn, " b=%s%s\r\n", BERPS_BUILD_TAG, BERPS_PAYLOAD_TAG);
-        berps_log(rb, rn);
-      }
-#endif
-#if BERPS_DWT_PROBE
-      /* Cumulative rather than per-interval: a lost log packet then costs
-         nothing, and the reader differences whichever two samples it received.
-         Rides the sync cadence (0.5-8 s), which the analysis does not care
-         about for the same reason. */
-      {
-        static char db[176];
-        berps_log_line_start(false);
-        const uint64_t cy_per_us = (uint64_t)(SystemCoreClock / 1000000UL);
-        int dn = snprintf(db, sizeof(db),
-                          "ip=%s k=%08lX dwt pkts=%lu llo=%lu tot_us=%lu "
-                          "llo_us=%lu hal_us=%lu tx_us=%lu b=%s%s\r\n",
-                          ipbuf,
-                          (unsigned long)key,
-                          (unsigned long)g_dwt_pkts,
-                          (unsigned long)g_dwt_llo,
-                          (unsigned long)(g_dwt_tot_cy / cy_per_us),
-                          (unsigned long)(g_dwt_llo_cy / cy_per_us),
-                          (unsigned long)(g_dwt_hal_cy / cy_per_us),
-                          (unsigned long)(g_dwt_tx_cy / cy_per_us),
-
-                          BERPS_BUILD_TAG, BERPS_PAYLOAD_TAG);
-#if UDP_LOG
-        berps_log(db, dn);
-#endif
-      }
-#endif
-
-#endif
+      un += snprintf(ub + un, sizeof(ub) - (size_t)un, " b=%s%s\r\n", BERPS_BUILD_TAG, BERPS_PAYLOAD_TAG);
+      berps_log(ub, un);
     }
+#endif
+    {
+      static char rb[420];
+      berps_log_line_start(false);
+      int rn = snprintf(rb, sizeof(rb), "ip=%s k=%08lX rxs", ipbuf, (unsigned long)key);
+      rn += udp_sync_rx_stamp_format(rb + rn, (int)sizeof(rb) - rn);
+      rn += snprintf(rb + rn, sizeof(rb) - (size_t)rn, " b=%s%s\r\n", BERPS_BUILD_TAG, BERPS_PAYLOAD_TAG);
+      berps_log(rb, rn);
+    }
+#if BERPS_DWT_PROBE
+    {
+      static char db[176];
+      berps_log_line_start(false);
+      const uint64_t cy_per_us = (uint64_t)(SystemCoreClock / 1000000UL);
+      int dn = snprintf(db, sizeof(db),
+                        "ip=%s k=%08lX dwt pkts=%lu llo=%lu tot_us=%lu "
+                        "llo_us=%lu hal_us=%lu tx_us=%lu b=%s%s\r\n",
+                        ipbuf,
+                        (unsigned long)key,
+                        (unsigned long)g_dwt_pkts,
+                        (unsigned long)g_dwt_llo,
+                        (unsigned long)(g_dwt_tot_cy / cy_per_us),
+                        (unsigned long)(g_dwt_llo_cy / cy_per_us),
+                        (unsigned long)(g_dwt_hal_cy / cy_per_us),
+                        (unsigned long)(g_dwt_tx_cy / cy_per_us),
+                        BERPS_BUILD_TAG, BERPS_PAYLOAD_TAG);
+      berps_log(db, dn);
+    }
+#endif
+  }
+}
+
+/* ------------------------------------------------------------------ the sender, step by step */
+
+/**
+ * @brief Sender step: report once at start-up who this board is (log stream and UART).
+ *
+ * @param key UID key of the board.
+ * @param pri its priority.
+ */
+static void sender_report_boot(uint32_t key, uint8_t pri)
+{
+  static char b[320]; /* static: a queued log frame points into it */
+  int n;
+  if (__HAL_RCC_GET_FLAG(RCC_FLAG_SFTRST))
+  {
+    n = snprintf(b, sizeof(b), "k=%08lX BOOT recovered from software reset\r\n", (unsigned long)key);
+    berps_log(b, n);
+    if (n > 0)
+    {
+      berps_uart_write((uint8_t *)b, n);
+    }
+  }
+  __HAL_RCC_CLEAR_RESET_FLAGS();
+
+  n = snprintf(b, sizeof(b),
+               "k=%08lX MAC %02X:%02X:%02X:%02X:%02X:%02X pri=%d build=%s %s %s %s\r\n",
+               (unsigned long)key,
+               gnetif.hwaddr[0], gnetif.hwaddr[1], gnetif.hwaddr[2],
+               gnetif.hwaddr[3], gnetif.hwaddr[4], gnetif.hwaddr[5],
+               (int)pri,
+               BERPS_BUILD_TAG, BERPS_PAYLOAD_TAG, __DATE__, __TIME__);
+  berps_log(b, n);
+  if (n > 0)
+  {
+    berps_uart_write((uint8_t *)b, n);
+  }
+
+#if BERPS_CAMERA
+  berps_camera_init();
+  n = snprintf(b, sizeof(b), "k=%08lX CAM OV5640 present=%d id=%04X\r\n",
+               (unsigned long)key, (int)berps_camera_present(),
+               (unsigned)berps_camera_chip_id());
+  berps_log(b, n);
+  if (n > 0)
+  {
+    berps_uart_write((uint8_t *)b, n);
+  }
+#endif
+}
+
+/**
+ * @brief Sender step: serve the open slot and report its demand.
+ *
+ * The demand is what the application wanted: frames sent plus frames shed, one tick each,
+ * measured against the width the slot was opened with. A held sync burst is released as
+ * soon as the last frame is handed over.
+ */
+static void sender_serve_slot(void)
+{
+  uint32_t offered = berps_nr_of_test_payload_packets();
+  uint32_t served_width = berps_slot_open_width_ticks();
+#if BERPS_SLOT_PROBE
+  LD3_GPIO_Port->BSRR = LD3_Pin;
+#endif
+  int sent = berps_test_payload_send();
+  berps_epoch_plane_slot_done();
+#if BERPS_SLOT_PROBE
+  LD3_GPIO_Port->BSRR = (uint32_t)LD3_Pin << 16;
+#endif
+  uint32_t shed = (offered > (uint32_t)sent) ? offered - (uint32_t)sent : 0U;
+  berps_epoch_plane_report_served((uint32_t)sent + shed, served_width);
+  berps_note_slot_send(sent);
+}
+
+/**
+ * @brief Sender step: show the clock state on the LEDs, one toggle per pass.
+ *
+ * No clock yet: LD1 and LD2 blink together. Synced to a time server (the given one or a
+ * member's): LD2. Everything else (own clock, server clock given up): LD1.
+ */
+static void sender_show_leds(void)
+{
+  if (!udp_sync_startup_done())
+  {
+    HAL_GPIO_TogglePin(LD1_GPIO_Port, LD1_Pin);
+    HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);
+  }
+  else if (udp_sync_is_synced())
+  {
+    HAL_GPIO_WritePin(LD1_GPIO_Port, LD1_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);
+  }
+  else
+  {
+    HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_TogglePin(LD1_GPIO_Port, LD1_Pin);
   }
 }
 /* USER CODE END 4 */
@@ -1625,311 +1458,59 @@ void StartDefaultTask(void const * argument)
   /* init code for LWIP */
   MX_LWIP_Init();
   /* USER CODE BEGIN 5 */
-  /* build must override HSE_STARTUP_TIMEOUT; fail loudly if the override is lost */
+  /* The sender: the stand-in for the application's sending side.
+
+       wait for a new send window --opened--> serve the slot --> report its demand
+                |
+              timeout (no slot: joining, denied, not due, nothing to send)
+                v
+       keep the sink's ARP entry alive, declare what would be sent
+
+     It runs at High: blocked between slots and between ticks, it costs nothing, and its
+     wakes preempt everything else. */
   _Static_assert(HSE_STARTUP_TIMEOUT == 5000U, "HSE_STARTUP_TIMEOUT override lost");
 
-  berps_set_sender_task(osThreadGetId()); /* the app task is the sender */
-#if UDP_LOG
+  berps_set_sender_task(osThreadGetId());
   berps_log_init();
-#endif
-  uint8_t uid[BERPS_UID_LEN];
-  berps_get_uid(uid);
-  uint32_t key = berps_uid_key();
   uint8_t pri = berps_get_priority();
 #if BERPS_MULTIRATE
-  /* Announced from here on; the epoch plane reads it when building each
-     announce, so peers converge on the new contract within one epoch. */
-  berps_epoch_plane_set_period_cycles(
-      (pri < 11U) ? g_period_by_prio[pri] : g_period_by_prio[10]);
+  berps_epoch_plane_set_period_cycles((pri < 11U) ? g_period_by_prio[pri] : g_period_by_prio[10]);
 #endif
 #if BERPS_SEED_CONTRACT
-  /* Seed the contract from the payload this node is about to generate instead
-     of climbing to it at BERPS_GRAZE_CAP_US per epoch. The load tables already
-     know the answer; the estimator would spend ~30 epochs rediscovering it. */
-  berps_epoch_plane_set_initial_window_us(
-      berps_nr_of_test_payload_packets() * BERPS_PKT_WIRE_US);
+  berps_epoch_plane_set_initial_width_us(berps_nr_of_test_payload_packets() * BERPS_PKT_WIRE_US);
 #endif
-
-  /* previous reset was software -> Error_Handler retried (e.g. ST-LINK clock
-   came up late). Report now that UART/UDP are alive. */
-  if (__HAL_RCC_GET_FLAG(RCC_FLAG_SFTRST))
-  {
-    char b[112];
-    int n = snprintf(b, sizeof(b),
-                     "k=%08lX BOOT recovered from software reset\r\n",
-                     (unsigned long)key);
-#if UDP_LOG
-    berps_log(b, n);
-#endif
-    if (n > 0)
-    {
-      berps_uart_write((uint8_t *)b, n);
-    }
-  }
-  __HAL_RCC_CLEAR_RESET_FLAGS(); /* so the next boot's flags reflect only the next reset */
-
-  // print MAC address once
-  char b[320]; /* the :9000 status line is 240 chars and grows with its counters */
-  int n = snprintf(b, sizeof(b),
-                   "k=%08lX MAC %02X:%02X:%02X:%02X:%02X:%02X pri=%d build=%s %s %s %s\r\n",
-                   (unsigned long)key,
-                   gnetif.hwaddr[0], gnetif.hwaddr[1], gnetif.hwaddr[2],
-                   gnetif.hwaddr[3], gnetif.hwaddr[4], gnetif.hwaddr[5],
-                   (int)pri,
-                   BERPS_BUILD_TAG, BERPS_PAYLOAD_TAG, __DATE__, __TIME__);
-#if UDP_LOG
-  berps_log(b, n);
-#endif
-  if (n > 0)
-  {
-    berps_uart_write((uint8_t *)b, n);
-  }
-
-#if BERPS_CAMERA
-  /* Camera bonus track: probe the OV5640 over SCCB and report once.
-     Harmless with nothing wired: present=0 id=0000. */
-  berps_camera_init();
-  n = snprintf(b, sizeof(b), "k=%08lX CAM OV5640 present=%d id=%04X\r\n",
-               (unsigned long)key, (int)berps_camera_present(),
-               (unsigned)berps_camera_chip_id());
-#if UDP_LOG
-  berps_log(b, n);
-#endif
-  if (n > 0)
-  {
-    berps_uart_write((uint8_t *)b, n);
-  }
-#endif
-
-#if UDP_LOG
-  /* Sink socket, payload ring and the sink's ARP entry, before the first
-     slot: the first send call used to set these up inside that slot, and
-     lost it (2026-09-22). */
+  sender_report_boot(berps_uid_key(), pri);
   berps_test_payload_init();
-#endif
-  bool s_sink_known = false; /* the sink's MAC is in the ARP table (berps_sink_arp_refresh) */
-  (void)s_sink_known;        /* without UDP_LOG there is no refresh and it stays false */
-  bool s_declared = false;   /* the first demand declaration with a clock has gone out (the idle path) */
-  uint32_t s_idle_passes = 0U; /* slot waits that timed out at the idle cadence, for the ARP refresh */
-  (void)s_idle_passes;
 
+  bool sink_known = false;    /* the sink's MAC address is in the ARP table */
+  bool declared = false;      /* the first demand declaration with a clock has gone out */
+  uint32_t idle_passes = 0U;
+
+  osThreadSetPriority(osThreadGetId(), osPriorityHigh);
   for (;;)
   {
-#if !((BERPS_TICK_CENTI_US > 0U) && BERPS_SEND_TIMER_PACED)
-    /* back to normal priority, whatever path the last cycle took (see the
-       boost at the pre-slot wake below) */
-    osThreadSetPriority(osThreadGetId(), osPriorityNormal);
-#endif /* timer-paced: the sender stays at High, the :9000 printer is its own task */
-
-    /* ask BERPS for our slot (stand-in for the future camera) */
-    uint32_t remaining_us = 0;
-    /* A node whose contract is zero (it advertised nothing to send) has no slot to
-       wait for; it waits at the boot cadence instead, so the declaration below sees
-       a change of its load within 100 ms. So does a node that has not declared yet:
-       its first declaration then precedes its first announce (the announce waits
-       for the next epoch boundary plus a join window, at least 157 ms after the
-       clock is established; the declaration follows the clock within 100 ms), and
-       a board that boots idle announces zero from the start instead of holding a
-       bootstrap slot it would leave empty for an epoch. Every other node keeps the
-       long wait. */
-    bool idle = (berps_epoch_plane_get_duration_in_effect() == 0U) || !s_declared;
-    (void)idle;
-#if (BERPS_TICK_CENTI_US > 0U) && BERPS_SEND_TIMER_PACED
-    /* Timer-paced sender: the slot-start interrupt wakes us, no lead and no
-       spin. We wait for it and send the slot at High, above the cycle task:
-       blocked, the priority costs nothing, and inside the slot we run for one
-       frame's work per tick and sleep in between, so nobody is starved (t426
-       starved the cycle task from High only because the loop polled). The
-       wait outlasts the longest contract period (30 cycles = 990 ms). The
-       sender stays at High between slots as well: the :9000 printer is its
-       own task now, and the drop to Normal for it was what let the log burst
-       delay the next slot of a node whose slot fills the cycle (2026-09-22). */
-    osThreadSetPriority(osThreadGetId(), osPriorityHigh);
-    /* Until the sink's MAC is known the wait is short, so the refresh below runs
-       every 100 ms: a link that came up after berps_test_payload_init() must be
-       resolved before the first slot, which follows the join by about a second. */
-    bool got_slot = berps_wait_slot_open(&remaining_us, (s_sink_known && !idle) ? 1200U : 100U);
-#elif BERPS_TICK_CENTI_US > 0U
-    /* Two-phase wake: CH3 fires BERPS_GRID_PREP_LEAD_US before the slot,
-       prep runs ahead of tick 0, then the window is taken by polling. A
-       lead timeout falls back to the classic window wait, which covers the
-       first cycle after boot (lead not yet registered when CH3 was armed)
-       and cycles without a slot. */
-    /* The lead wait must outlast the longest contract period (30 cycles =
-       990 ms): with a short timeout the app spends part of each loop outside
-       this wait, and a CH3 pulse landing there is destroyed by the signal
-       machinery (notification bits clear on every wake) -- r011/r012:
-       period-15/30 nodes built and armed their slots correctly (due= counts
-       exact) yet delivered nothing. 1200 ms keeps the app parked HERE. */
-#if (BERPS_WAKE_PROBE == 2) || BERPS_SENDER_WAIT_ABOVE
-    /* Wait for the lead ABOVE the Normal tasks, so the wake preempts whatever
-       is running instead of queueing for a time slice (BERPS_SENDER_WAIT_ABOVE;
-       wake probe mode 2 measured exactly this). Blocked, the priority costs
-       nothing; the loop top restores Normal. */
-    osThreadSetPriority(osThreadGetId(), osPriorityAboveNormal);
-#endif
-    bool got_slot = berps_wait_slot(BERPS_GRID_PREP_LEAD_US, &remaining_us, 1200);
-    if (got_slot)
+    /* A node without a slot for lack of demand, or one that has not declared yet, checks
+       its load every 100 ms; so does one that still has to resolve the sink. Everyone else
+       waits longer than the longest contract period (30 cycles). */
+    bool idle = (berps_epoch_plane_get_duration_in_effect() == 0U) || !declared;
+    if (berps_wait_slot_open(NULL, (sink_known && !idle) ? 1200U : 100U))
     {
-      /* Hold the CPU from the lead wake until tick 0 is decided. At normal
-         priority a time slice lost to an equal-priority task (EthIf, lwIP,
-         sync, status, epoch plane) made the start >= 1 tick late and shed the
-         slot's last frame: t423/t424, 0.24 % of slots, ~1.15 ms late, the
-         fleet's last 0.012 %. High is above the BERPS task, whose CH2 wake
-         lands right here; it waits the few hundred us. Once tick 0 is decided,
-         berps_test_payload_send() steps down to AboveNormal for the rest of
-         the slot. */
-      osThreadSetPriority(osThreadGetId(), osPriorityHigh);
-      uint32_t t0 = udp_sync_get_raw_time_lo32();
-      bool boosted = true;
-      while (!berps_can_send(&remaining_us))
-      {
-        if (boosted &&
-            (udp_sync_get_raw_time_lo32() - t0) > (BERPS_GRID_PREP_LEAD_US + 300U))
-        {
-          /* not open 300 us past the slot start: no slot is coming soon
-             (joining, denied, or sync holding it), so stop holding the CPU */
-          osThreadSetPriority(osThreadGetId(), osPriorityNormal);
-          boosted = false;
-        }
-        if ((udp_sync_get_raw_time_lo32() - t0) >
-            (BERPS_GRID_PREP_LEAD_US + 5000U))
-        {
-          g_no_window++;
-          got_slot = false; /* window never opened: sync held it this cycle */
-          break;
-        }
-      }
+      sender_serve_slot();
     }
     else
     {
-      got_slot = berps_wait_slot(0, &remaining_us, 50);
-    }
-#else
-    bool got_slot = berps_wait_slot(0, &remaining_us, 200);
-#endif
-    // this is where the loop beginns after wake
-#if UDP_LOG
-    if (!got_slot)
-    {
-      /* no slot lately (joining, denied, between periods, or nothing to send):
-         keep the sink's ARP entry stable, so the first frame of the next slot
-         does not resolve it and lose itself to the one-deep ARP queue. At the
-         idle cadence only every twelfth time: the refresh takes the lwIP core
-         lock, and a re-entry slot that opens while the sender waits for that
-         lock starts late; every 1.2 s is the cadence every slotless node had
-         before the idle path existed. */
-      if (!idle || !s_sink_known || ((++s_idle_passes % 12U) == 0U))
+      /* at the idle cadence only every twelfth pass: the refresh takes the stack's lock */
+      if (!idle || !sink_known || ((++idle_passes % 12U) == 0U))
       {
-        s_sink_known = berps_sink_arp_refresh();
+        sink_known = berps_sink_arp_refresh();
       }
-      /* Say what we would send. Only a node whose contract is zero takes it
-         (berps_epoch_plane_store_demand): the way back in for a node that
-         advertised nothing, and, before the first announce, the way to announce
-         zero from the start for a node that boots idle. Gated on the clock: the
-         staircase table reads zero until the board has one, and that zero says
-         nothing about the load. In contract units: one tick per frame on the
-         grid, the frame's wire time off it. */
-      if (udp_sync_clock_established())
+      if (udp_sync_startup_done())
       {
-#if BERPS_TICK_CENTI_US > 0U
-        berps_epoch_plane_store_demand(berps_nr_of_test_payload_packets());
-#else
-        berps_epoch_plane_store_demand(berps_nr_of_test_payload_packets() * BERPS_PKT_WIRE_US);
-#endif
-        s_declared = true;
+        berps_epoch_plane_declare_demand(berps_nr_of_test_payload_packets());
+        declared = true;
       }
     }
-#endif
-    if (got_slot)
-    {
-#if UDP_LOG
-      uint32_t offered = berps_nr_of_test_payload_packets(); /* this cycle's table value */
-#if BERPS_TICK_CENTI_US == 0U
-      uint32_t t_start = udp_sync_get_raw_time_lo32(); /* elapsed-us pricing */
-#else
-      /* The width THIS slot was opened with, for the demand report below: by the time the
-         last frame is out, a cycle job that runs before the boundary may have activated the
-         next contract already. */
-      uint32_t served_width_dur = berps_slot_open_width_dur();
-#endif
-#if BERPS_SLOT_PROBE
-      LD3_GPIO_Port->BSRR = LD3_Pin; /* slot occupied */
-#endif
-      int sent = berps_test_payload_send(); /* no-op when count is 0 */
-      /* Last frame handed over: a sync burst held behind this slot may go now
-         (BERPS_SYNC_AFTER_SLOT). The lead-wake build then drops back to
-         Normal and yields, so the epoch plane, which is Normal too, runs at
-         once instead of at the next time slice. Timer-paced, the sender keeps
-         High: it is back in its slot wait a few microseconds from here and
-         the epoch plane runs then; the drop was what let the :9000 burst
-         delay the next slot (2026-09-22). */
-      berps_epoch_plane_slot_done();
-#if !((BERPS_TICK_CENTI_US > 0U) && BERPS_SEND_TIMER_PACED)
-      osThreadSetPriority(osThreadGetId(), osPriorityNormal);
-      osThreadYield();
-#endif
-#if BERPS_SLOT_PROBE
-      LD3_GPIO_Port->BSRR = (uint32_t)LD3_Pin << 16; /* slot released */
-#endif
-      /* Demanded duration: what this cycle's load would have lasted, shed
-         packets priced at wire cost. Uncensored by the deny point, so the
-         contract can grow without a transmit license into the guard. The
-         load table can step between the two reads, hence the guard. */
-      uint32_t shed = (offered > (uint32_t)sent) ? offered - (uint32_t)sent : 0U;
-#if BERPS_TICK_CENTI_US > 0U
-      /* On the grid every sent frame occupies exactly one tick, so the
-         demanded duration is the tick count itself. Elapsed time would only
-         smear prep noise into the ceil quantizer: r004 measured est = 25
-         ticks for 24 offered packets, and the phantom tick crowded a node
-         out of the cycle. Zero is a value (2026-09-24): a slot in which
-         nothing was offered reports no demand, and a history of zeros brings
-         the contract to zero (the idle path, berps_epoch_plane.c). Until then
-         the report was clamped to one tick "to keep the floor contract alive",
-         which is exactly the window that stood empty every cycle on every idle
-         board (t481: esl a perfect ladder). */
-      {
-        uint32_t dticks = (uint32_t)sent + shed;
-        /* ticks in, ticks stored, ticks announced: no encoding between the
-           demand and the contract exists any more (the double-ceil phantom
-           tick of t094 is unrepresentable) */
-        berps_epoch_plane_store_runtime_for(dticks, served_width_dur);
-      }
-#else
-      {
-        /* nothing offered: no demand, as on the grid (the elapsed time of a
-           no-op send is a few microseconds, never zero) */
-        uint32_t slot_us = udp_sync_get_raw_time_lo32() - t_start;
-        berps_epoch_plane_store_runtime(
-            (offered == 0U) ? 0U : slot_us + shed * BERPS_PKT_WIRE_US);
-      }
-#endif
-      berps_note_slot_send(sent); /* diagnostic: taken but empty? */
-
-#endif
-    }
-    /* --- status LEDs ---------------------------------------------------
-       Not connected (no frame ever received): LD1 + LD2 blink together.
-       Running on local time (linked, unsynced): LD1 is the mode LED.
-       Running synced: LD2 is the mode LED, LD1 dark.
-       The mode LED toggles once per loop pass; the pass rate makes it a
-       fast blink while getting slots (a slot every cycle) and a slow blink
-       when idle (the 200 ms wait timeout). */
-    if (!udp_sync_clock_established())
-    {
-      HAL_GPIO_TogglePin(LD1_GPIO_Port, LD1_Pin);
-      HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);
-    }
-    else if (udp_sync_is_synced())
-    {
-      HAL_GPIO_WritePin(LD1_GPIO_Port, LD1_Pin, GPIO_PIN_RESET);
-      HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);
-    }
-    else
-    {
-      HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);
-      HAL_GPIO_TogglePin(LD1_GPIO_Port, LD1_Pin);
-    }
+    sender_show_leds();
   }
 
   /* USER CODE END 5 */

@@ -34,7 +34,9 @@ LOG="$REC_ROOT/guard_$(date +%F).log"
   || { echo "!! TAGS has ${#S_TAG[@]} entries but GUARDS has ${#S_GUARD[@]}" >&2; exit 2; }
 
 export BUILD_CONFIG=Release
-export BERPS_FLEET_N=$FLEET_N FLEET_N
+# FLEET_N: boards that must answer the fleet check. BERPS_FLEET_N: boards the fair share is
+# divided by. They differ once a board that sends nothing (a dedicated time server) is plugged in.
+export BERPS_FLEET_N=${BERPS_FLEET_N:-$FLEET_N} FLEET_N
 export BERPS_LOAD_MODE=BERPS_LOAD_${LOAD} BERPS_LOAD_PCT=${LOAD_PCT} BERPS_GRAZE_CAP_US=${CAP_US}U
 LTAG=$([ "$LOAD" = FIXED ] && echo "f${LOAD_PCT}" || tr '[:upper:]' '[:lower:]' <<< "$LOAD")
 
